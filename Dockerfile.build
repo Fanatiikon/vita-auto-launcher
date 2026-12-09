@@ -1,6 +1,6 @@
 FROM vitasdk/vitasdk:latest
 
-RUN vdpm install vita2d
-RUN apk add --no-cache pngquant
+RUN vdpm install libvita2d
+RUN apt-get update && apt-get install -y pngquant && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
