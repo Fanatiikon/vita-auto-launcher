@@ -25,6 +25,7 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: true
           files: |
             build/plugin/VitaAutoLauncher.suprx
             build/configurator/VALConfigurator.vpk
