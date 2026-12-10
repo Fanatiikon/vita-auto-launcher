@@ -4,6 +4,8 @@ A taiHEN plugin for PS Vita that opens your own launcher instead of LiveArea, on
 
 Comes with a companion configurator app (VPK) for selecting the launcher from within the Vita.
 
+**Looking for a launcher?** [PS5ita](https://github.com/Fanatiikon/PS5ita) is a lightweight PS5-style launcher that supports all of these features, and a working example if you want to add them to your own.
+
 - [What you get](#what-you-get)
 - [Installation](#installation)
 - [Using it](#using-it)
