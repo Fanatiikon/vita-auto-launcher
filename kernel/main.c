@@ -17,7 +17,11 @@
 #include "logo.h"
 
 #define MAX_MS         5000
+#define BOOT_MAX_MS    9000      // starting up takes longer
 #define AFTER_EXIT_MS  3000
+#define RESUME_HOLD_MS 1200      // how long LiveArea takes to get out of the way
+#define PS_TAP_US      400000    // a press of PS shorter than this is a tap
+#define PS_GAP_US      400000    // and a second one this soon makes it a double press
 
 static tai_hook_ref_t set_ref;
 static SceUID hook = -1;
@@ -28,21 +32,27 @@ static volatile int    covering = 0;
 static volatile SceUID asked_by = 0;        // its own pictures don't end the cover
 static volatile SceUID gone_pid = 0;        // nor do late ones from a closing app
 static volatile uint32_t until;             // microseconds, may wrap around
+static volatile uint32_t hold_until;        // another app drawing before this doesn't end it
 static volatile SceUID watched = 0, watched_kernel = 0;
 static uint32_t black_row[1024];
 static uint32_t logo_row[LOGO_W];
 static volatile int with_logo = 0;          // only while the Vita is starting
+static volatile int logo_layer = -1;        // where the logo was last painted
 static SceUID ps_thread = -1;
 static volatile int stopping = 0;
+static volatile int ps_twice = 0;           // PS was pressed twice, and nobody has asked yet
 
 static void cover(SceUID by, unsigned int ms, int logo) {
     if (!shell_pid)
         return;
-    if (ms > MAX_MS)
+    if (logo && ms >= MAX_MS)
+        ms = BOOT_MAX_MS;               // asked for as long as possible
+    else if (ms > MAX_MS)
         ms = MAX_MS;
     with_logo = logo;
     asked_by = by;
-    until = (uint32_t)ksceKernelGetSystemTimeWide() + ms * 1000;
+    hold_until = (uint32_t)ksceKernelGetSystemTimeWide();
+    until = hold_until + ms * 1000;
     covering = 1;
 }
 
@@ -66,6 +76,11 @@ static void paint(const SceDisplayFrameBuf *p) {
 }
 
 static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, int sync) {
+    // While the launcher starts, the screen is blanked for a couple of seconds. Leaving
+    // that out keeps the last picture, the logo, on screen.
+    if (covering && with_logo && head == 0 && index == logo_layer && (!p || !p->base) &&
+        (int32_t)(until - (uint32_t)ksceKernelGetSystemTimeWide()) > 0)
+        return 0;
     // The size limits keep us inside a normal Vita screen buffer.
     if (covering && head == 0 && p && p->base &&
         p->width >= 480 && p->width <= 960 && p->height >= 272 && p->height <= 544 &&
@@ -75,7 +90,16 @@ static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, i
             covering = 0;
         } else if (pid == shell_pid) {
             paint(p);
-        } else if (pid != asked_by && pid != gone_pid && pid != KERNEL_PID) {
+            if (with_logo)
+                logo_layer = index;
+        } else if (with_logo) {
+            // While starting up, the launcher shows blank frames before it is ready, and
+            // the logo would blink. So it goes over those too, until the launcher calls
+            // valCoverHide (or the time is up).
+            if (pid != KERNEL_PID)
+                paint(p);
+        } else if (pid != asked_by && pid != gone_pid && pid != KERNEL_PID &&
+                   (int32_t)((uint32_t)ksceKernelGetSystemTimeWide() - hold_until) >= 0) {
             covering = 0;                   // the next app is on screen
         }
     }
@@ -83,17 +107,44 @@ static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, i
 }
 
 // Pressing PS while the screen is covered means you want to see LiveArea.
+// Pressing it twice means you want the launcher.
 static int ps_watch_thread(SceSize args, void *argp) {
+    int was_down = 0, tapped = 0;
+    uint32_t down_at = 0, tapped_at = 0;
     while (!stopping) {
-        if (covering) {
-            SceCtrlData pad;
-            memset(&pad, 0, sizeof(pad));
-            if (ksceCtrlPeekBufferPositive(0, &pad, 1) > 0 && (pad.buttons & SCE_CTRL_PSBUTTON))
-                covering = 0;
+        SceCtrlData pad;
+        memset(&pad, 0, sizeof(pad));
+        int down = ksceCtrlPeekBufferPositive(0, &pad, 1) > 0 && (pad.buttons & SCE_CTRL_PSBUTTON);
+        uint32_t now = (uint32_t)ksceKernelGetSystemTimeWide();
+        if (down && covering)
+            covering = 0;
+        if (down && !was_down) {
+            down_at = now;
+        } else if (!down && was_down) {
+            if (now - down_at >= PS_TAP_US) {               // held, for the quick menu
+                tapped = 0;
+            } else if (tapped && down_at - tapped_at < PS_GAP_US) {
+                tapped = 0;
+                ps_twice = 1;       // on letting go, so the press can't lift the cover
+            } else {
+                tapped = 1;
+                tapped_at = now;
+            }
         }
+        was_down = down;
         ksceKernelDelayThread(20000);
     }
     return 0;
+}
+
+// Whether PS has been pressed twice since this was last asked.
+int valCoverPsTwice(void) {
+    uint32_t state;
+    ENTER_SYSCALL(state);
+    int result = ps_twice;
+    ps_twice = 0;
+    EXIT_SYSCALL(state);
+    return result;
 }
 
 // The watched app has ended: cover at once, before LiveArea is seen.
@@ -131,12 +182,25 @@ int valCoverShow(unsigned int ms) {
     return 0;
 }
 
-// The same, with the logo: for while the Vita is starting.
+// The same, with the logo: for while the Vita is starting. Another app drawing doesn't
+// end this one.
 int valCoverBoot(unsigned int ms) {
     uint32_t state;
     ENTER_SYSCALL(state);
     gone_pid = 0;
     cover(ksceKernelGetProcessId(), ms, 1);
+    EXIT_SYSCALL(state);
+    return 0;
+}
+
+// For going back to an app that is already open. It draws again at once, while LiveArea
+// is still on its way out, so the cover stays on for a moment whatever else draws.
+int valCoverResume(void) {
+    uint32_t state;
+    ENTER_SYSCALL(state);
+    gone_pid = 0;
+    cover(ksceKernelGetProcessId(), RESUME_HOLD_MS + 800, 0);
+    hold_until += RESUME_HOLD_MS * 1000;
     EXIT_SYSCALL(state);
     return 0;
 }

@@ -15,3 +15,5 @@ ValCover:
         - valCoverWatch
         - valCoverHide
         - valCoverBoot
+        - valCoverPsTwice
+        - valCoverResume

@@ -10,6 +10,9 @@
 #define RETURN_PATH    "ux0:/data/VitaAutoLauncher/return"
 #define NO_COVER_PATH  "ux0:/data/VitaAutoLauncher/nocover"
 #define LAUNCHED_PATH  "ux0:/data/VitaAutoLauncher/launched"
+#define PLAYED_PATH    "ux0:/data/VitaAutoLauncher/played.txt"
+#define TIMING_PATH    "ux0:/data/VitaAutoLauncher/timing"
+#define PLAYED_SAVE_US 30000000  // how often play time is written down (30 s)
 
 #define COVER_MAX_MS   3000      // the black cover never stays longer than this
 #define LIVEAREA_BUDDY "NPXS10079"
@@ -19,6 +22,8 @@
 #define POLL_US          100000  // how often the foreground app is checked (100 ms)
 #define EXIT_WAIT_POLLS  4       // checks on an empty LiveArea before redirecting (400 ms)
 #define LAUNCHED_POLLS   300     // how long to wait for an announced app to appear (30 s)
+#define JUST_STARTED_US  10000000 // an app this new is given longer to come back (10 s)
+#define RESTART_POLLS    40      // checks on an empty LiveArea for such an app (4 s)
 
 #define BTN_SKIP       SCE_CTRL_SELECT
 #define BTN_DISABLE    (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER)
@@ -77,6 +82,19 @@ static int read_config(char *dst) {
     memcpy(dst, buf, TITLEID_LEN);
     dst[TITLEID_LEN] = 0;
     return 1;
+}
+
+// How long to see an empty LiveArea before deciding the game has quit. Some apps close
+// and reopen themselves as they start (VitaDeploy does), so a new one gets longer.
+static int exit_wait_polls(void) {
+    static char name[10];
+    static SceUInt64 since;
+    SceUInt64 now = sceKernelGetSystemTimeWide();
+    if (strcmp(name, fg_game) != 0) {
+        memcpy(name, fg_game, sizeof(name));
+        since = now;
+    }
+    return now - since < JUST_STARTED_US ? RESTART_POLLS : EXIT_WAIT_POLLS;
 }
 
 // Returns 1 if found, 0 if a complete scan confirms absence,
@@ -362,6 +380,22 @@ static void release_close_hooks(void) {
     }
 }
 
+// ---- PS pressed twice ----
+// Brings the launcher up from anywhere. A game that is open stays paused behind it.
+// Needs ValCover.skprx, which watches the button.
+
+static void ps_twice(void) {
+    if (valCoverPsTwice() != 1 || session_disabled || disabled_flag_exists())
+        return;
+    char titleid[10];
+    if (!read_config(titleid))
+        return;
+    if (cover_wanted())
+        valCoverShow(COVER_MAX_MS);     // so LiveArea isn't seen on the way
+    if (!launch_titleid(titleid))
+        cover_stop();
+}
+
 // ---- black cover at startup ----
 // With the lock screen disabled, LiveArea is on show from startup until the launcher
 // opens. With a lock screen we must not cover anything: it has to be seen.
@@ -397,6 +431,51 @@ static void boot_cover(void) {
     }
 }
 
+// ---- play time ----
+// How long each app is on screen. We are always running, so nothing is missed when a
+// launcher gets closed to make room for a big game. Lines of "titleid seconds" are added
+// to PLAYED_PATH, for the launcher to read and delete.
+
+static void save_played(const char *name, unsigned seconds) {
+    char line[32];
+    sprintf(line, "%s %u\n", name, seconds);
+    SceUID fd = sceIoOpen(PLAYED_PATH, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    if (fd >= 0) {
+        sceIoWrite(fd, line, strlen(line));
+        sceIoClose(fd);
+    }
+}
+
+// Called on every check with what is on screen.
+static void count_play_time(const char *front) {
+    static char playing[10];
+    static SceUInt64 last, owed;
+    SceUInt64 now = sceKernelGetSystemTimeWide();
+    SceUInt64 passed = last ? now - last : 0;
+    last = now;
+    if (passed > 2000000)               // we were held up: not time spent playing
+        passed = 0;
+    if (playing[0])
+        owed += passed;
+
+    char configured[10] = {0};
+    int counts = strlen(front) == TITLEID_LEN && strncmp(front, "NPXS", 4) != 0 &&
+                 !(read_config(configured) && strcmp(front, configured) == 0);
+    int changed = strcmp(playing, counts ? front : "") != 0;
+
+    if (playing[0] && owed >= 1000000 && (changed || owed >= PLAYED_SAVE_US)) {
+        unsigned seconds = (unsigned)(owed / 1000000);
+        save_played(playing, seconds);
+        owed -= (SceUInt64)seconds * 1000000;
+    }
+    if (changed) {
+        owed = 0;
+        memset(playing, 0, sizeof(playing));
+        if (counts)
+            memcpy(playing, front, TITLEID_LEN);
+    }
+}
+
 // A launcher can name the app it is about to start, by writing its title ID to
 // LAUNCHED_PATH. Without that, an app sent to the background while still loading is
 // never seen on screen, and closing it goes unnoticed. Returns 1 once that app is
@@ -411,6 +490,10 @@ static int adopt_launched(void) {
         int n = sceIoRead(fd, id, TITLEID_LEN);
         sceIoClose(fd);
         sceIoRemove(LAUNCHED_PATH);
+        // tells the launcher that we do the timing, so it doesn't count it twice
+        SceUID mark = sceIoOpen(TIMING_PATH, SCE_O_WRONLY | SCE_O_CREAT, 0666);
+        if (mark >= 0)
+            sceIoClose(mark);
         if (n == TITLEID_LEN) {
             memcpy(expected, id, sizeof(expected));
             polls_left = LAUNCHED_POLLS;
@@ -447,6 +530,9 @@ static int launcher_thread(SceSize args, void *argp) {
     while (!stop_requested) {
         sceKernelDelayThread(POLL_US);
 
+        if (state != STATE_INIT)
+            ps_twice();
+
         if (state == STATE_INIT) {
             boot_cover();
         } else if (adopt_launched()) {
@@ -454,6 +540,8 @@ static int launcher_thread(SceSize args, void *argp) {
             livearea_stable = 0;
             cover_watch(fg_pid);
         }
+
+        exit_wait_polls();              // notes when a new game is first tracked
 
         appId = 0;
         int foreground_count = sceAppMgrGetRunningAppIdListForShell(&appId, 1);
@@ -479,6 +567,8 @@ static int launcher_thread(SceSize args, void *argp) {
             if (sceAppMgrGetNameById(pid, appName) < 0 || appName[0] == 0)
                 continue;
         }
+
+        count_play_time(appName);
 
         switch (state) {
         case STATE_INIT:
@@ -621,7 +711,7 @@ static int launcher_thread(SceSize args, void *argp) {
                     livearea_stable++;
                     if (livearea_stable == 1)
                         cover_start();      // hide LiveArea from here on
-                    if (livearea_stable >= EXIT_WAIT_POLLS) {
+                    if (livearea_stable >= exit_wait_polls()) {
                         livearea_stable = 0;
                         int redirect_result = maybe_redirect();
                         if (redirect_result != 1)
@@ -634,6 +724,21 @@ static int launcher_thread(SceSize args, void *argp) {
                     }
                 }
             } else if (strncmp(appName, "NPXS", 4) != 0) {
+                char configured[10] = {0};
+                if (read_config(configured) && strcmp(appName, configured) == 0 &&
+                    strcmp(fg_game, configured) != 0) {
+                    // The launcher, brought up over the game. It is not a new game:
+                    // keep tracking the one paused behind it, and leave the cover
+                    // alone, as the launcher may be on its way back to that game.
+                    livearea_stable = 0;
+                    launcher_pid = pid;
+                    if (is_fg_game_alive() == 0) {      // closed from the launcher
+                        state = STATE_LAUNCHER_ACTIVE;
+                        fg_game[0] = 0;
+                        fg_pid = -1;
+                    }
+                    break;
+                }
                 // A different non-system app is now foreground — track it.
                 livearea_stable = 0;
                 cover_stop();
