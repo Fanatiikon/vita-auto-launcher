@@ -28,4 +28,5 @@ jobs:
           prerelease: true
           files: |
             build/plugin/VitaAutoLauncher.suprx
+            build/kernel/ValCover.skprx
             build/configurator/VALConfigurator.vpk
