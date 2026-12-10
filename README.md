@@ -26,6 +26,8 @@ Comes with a companion configurator app (VPK) for selecting the launcher from wi
 | `VALConfigurator.vpk` | Recommended | An app for choosing which launcher to open. |
 | `ValCover.skprx` | Optional | Kernel plugin that hides LiveArea behind a black screen. |
 
+When updating, replace `VitaAutoLauncher.suprx` and `ValCover.skprx` together.
+
 Download them from the [releases page](https://github.com/Fanatiikon/vita-auto-launcher/releases).
 
 ## Installation
@@ -76,6 +78,8 @@ Without it, LiveArea is visible for a moment every time the Vita switches betwee
 - **When the Vita boots**, if the lock screen is disabled with [NoLockScreen](https://github.com/TheOfficialFloW/VitaTweaks). With a normal lock screen nothing is covered at boot, so you can still unlock.
 - **When your launcher starts a game**, if the launcher supports it (see [below](#hiding-livearea-when-starting-an-app)).
 
+If your launcher is [PS5ita](https://github.com/Fanatiikon/PS5ita), the boot screen shows its logo instead of plain black. The picture is built into the plugin; `kernel/make_logo.py` makes it.
+
 You are never stuck on black: it always times out (a few seconds, or at most about 15 at boot), pressing **PS** lifts it straight away, and holding **SELECT** skips it along with the redirect.
 
 To turn it off without uninstalling, create an empty file at `ux0:/data/VitaAutoLauncher/nocover`.
@@ -94,6 +98,10 @@ Any app works as a launcher without changes. The following are optional extras t
 | `boot/<TITLEID>` | Plugin | "The Vita has just booted", for the configured launcher |
 | `launched` | Your launcher | "I am about to start this app" |
 | `return` | Your launcher | "Reopen me after the system app I am about to open" |
+
+### Launchers that stay open
+
+A launcher built to run as a system app is paused while a game runs, instead of closing. The plugin brings it back when the game is closed. Such a launcher should not exit after starting an app, and should call `valCoverHide` once it has drawn again, because the cover cannot tell when a system app draws. [PS5ita](https://github.com/Fanatiikon/PS5ita) works this way.
 
 ### Telling the plugin what you are starting
 
