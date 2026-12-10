@@ -2,7 +2,7 @@
 
 A taiHEN plugin for PS Vita that opens your own launcher instead of LiveArea, on boot and whenever you close a game or homebrew. An optional second plugin blacks out LiveArea in between, so the switch looks like it all happens inside your launcher.
 
-![Booting into PS5ita and starting a game on a real PS Vita](docs/demo.webp)
+![Booting into PS5ita and starting a game on a real PS Vita](docs/demo-2.0.webp)
 
 Recorded on a real PS Vita. [Watch the full video](https://github.com/Fanatiikon/PS5ita/releases/download/v2.0.0/PS5ita-showcase.mp4). The artwork shown is not included.
 
