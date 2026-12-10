@@ -14,3 +14,4 @@ ValCover:
         - valCoverShow
         - valCoverWatch
         - valCoverHide
+        - valCoverBoot

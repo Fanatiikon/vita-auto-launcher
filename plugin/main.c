@@ -258,6 +258,15 @@ static void cover_stop(void) {
     valCoverHide();
 }
 
+// While the Vita starts, PS5ita gets its logo; any other launcher gets plain black.
+static void cover_boot(unsigned int ms) {
+    char titleid[10] = {0};
+    if (read_config(titleid) && strcmp(titleid, "PS5ITA001") == 0)
+        valCoverBoot(ms);
+    else
+        valCoverShow(ms);
+}
+
 static void cover_start(void) {
     uint32_t btns = buttons_held();
     if ((btns & BTN_SKIP) || (btns & BTN_DISABLE) == BTN_DISABLE || !cover_wanted()) {
@@ -295,16 +304,43 @@ static const uint32_t close_nids[CLOSE_HOOKS] = {
 static SceUID close_hooks[CLOSE_HOOKS] = { -1, -1, -1, -1, -1, -1 };
 static tai_hook_ref_t close_refs[CLOSE_HOOKS];
 
-static void app_closing(void) {
+// Whether this process is something other than the tracked game. 0 if it can't be told.
+static int is_other_process(SceUID pid) {
+    char name[16] = {0};
+    if (pid <= 0 || sceAppMgrGetNameById(pid, name) < 0 || name[0] == 0)
+        return 0;
+    return strcmp(name, fg_game) != 0;
+}
+
+// which: the hooked function, numbered as in close_nids. target: its first argument,
+// which says what is being closed.
+static void app_closing(int which, int target) {
     char configured[10] = {0};
     if (fg_pid <= 0 || !read_config(configured) || strcmp(fg_game, configured) == 0)
         return;                     // not closing a game
+
+    // Other apps can be open beside a paused game (system apps, or a launcher that is
+    // one). Closing those must not cover the screen.
+    switch (which) {
+    case 0: case 4:                 // by app ID
+        if (is_other_process(sceAppMgrGetProcessIdByAppIdForShell(target)))
+            return;
+        break;
+    case 1: case 2:                 // by title ID
+        if (target && strncmp((const char *)target, fg_game, TITLEID_LEN) != 0)
+            return;
+        break;
+    case 5:                         // by process ID
+        if (is_other_process(target))
+            return;
+        break;
+    }                               // 3 closes every other app, the game included
     cover_start();
 }
 
 #define CLOSE_HOOK(n) \
     static int close_hook_##n(int a, int b, int c, int d) { \
-        app_closing(); \
+        app_closing(n, a); \
         return TAI_CONTINUE(int, close_refs[n], a, b, c, d); \
     }
 CLOSE_HOOK(0) CLOSE_HOOK(1) CLOSE_HOOK(2) CLOSE_HOOK(3) CLOSE_HOOK(4) CLOSE_HOOK(5)
@@ -356,7 +392,7 @@ static void boot_cover(void) {
         return;
     }
     if (lock_screen_disabled() && cover_wanted()) {
-        valCoverShow(1000);
+        cover_boot(1000);
         boot_covering = 1;
     }
 }
@@ -452,7 +488,7 @@ static int launcher_thread(SceSize args, void *argp) {
                     boot_noted = 1;
                 }
                 if (boot_covering)          // last until the launcher draws
-                    valCoverShow(BOOT_LAUNCH_MS);
+                    cover_boot(BOOT_LAUNCH_MS);
                 int result = maybe_redirect();
                 if (result != 1 && boot_covering)
                     cover_stop();
@@ -532,7 +568,10 @@ static int launcher_thread(SceSize args, void *argp) {
 
                 // Is the configured launcher still alive (suspended)?
                 // Suspended processes retain their PID and return a name via
-                // GetNameById. If it's alive it will resume — no redirect needed.
+                // GetNameById. A launcher that runs as a system app stays open
+                // beside the game, but is not brought back by itself: it has to be
+                // asked for, the same as one that has to be started again.
+                int launcher_waiting = 0;
                 if (launcher_pid >= 0 && have_config) {
                     int launcher_status = -1;
 
@@ -548,15 +587,8 @@ static int launcher_thread(SceSize args, void *argp) {
                     if (launcher_status != 1)
                         launcher_status = scan_app_name(configured);
 
-                    if (launcher_status == 1) {
-                        // The configured launcher is still running/suspended.
-                        livearea_stable = 0;
-                        cover_stop();
-                        state = STATE_LAUNCHER_ACTIVE;
-                        fg_game[0] = 0;
-                        fg_pid = -1;
-                        break;
-                    }
+                    if (launcher_status == 1)
+                        launcher_waiting = 1;
 
                     if (launcher_status < 0) {
                         // Inconclusive: keep the PID and wait for another poll.
@@ -564,14 +596,16 @@ static int launcher_thread(SceSize args, void *argp) {
                         break;
                     }
 
-                    launcher_pid = -1; // complete scan confirms it is gone
+                    if (!launcher_waiting)
+                        launcher_pid = -1; // complete scan confirms it is gone
                 }
 
                 // Check if another app is already in the process list
                 // (e.g. the launcher immediately started the next game).
                 char other[10] = {0};
                 SceUID other_pid = -1;
-                int other_status = find_other_running(other, &other_pid);
+                // (A waiting launcher would be mistaken for one, so don't look.)
+                int other_status = launcher_waiting ? 0 : find_other_running(other, &other_pid);
 
                 if (other_status == 1) {
                     livearea_stable = 0;

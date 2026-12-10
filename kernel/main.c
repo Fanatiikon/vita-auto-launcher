@@ -14,6 +14,7 @@
 #include <psp2kern/ctrl.h>
 #include <psp2kern/kernel/sysclib.h>
 #include <taihen.h>
+#include "logo.h"
 
 #define MAX_MS         5000
 #define AFTER_EXIT_MS  3000
@@ -29,17 +30,39 @@ static volatile SceUID gone_pid = 0;        // nor do late ones from a closing a
 static volatile uint32_t until;             // microseconds, may wrap around
 static volatile SceUID watched = 0, watched_kernel = 0;
 static uint32_t black_row[1024];
+static uint32_t logo_row[LOGO_W];
+static volatile int with_logo = 0;          // only while the Vita is starting
 static SceUID ps_thread = -1;
 static volatile int stopping = 0;
 
-static void cover(SceUID by, unsigned int ms) {
+static void cover(SceUID by, unsigned int ms, int logo) {
     if (!shell_pid)
         return;
     if (ms > MAX_MS)
         ms = MAX_MS;
+    with_logo = logo;
     asked_by = by;
     until = (uint32_t)ksceKernelGetSystemTimeWide() + ms * 1000;
     covering = 1;
+}
+
+// Black, with the logo in the middle if wanted. The caller has checked that the screen
+// is at least 480x272, which the logo fits inside.
+static void paint(const SceDisplayFrameBuf *p) {
+    unsigned int left = (p->width - LOGO_W) / 2, top = (p->height - LOGO_H) / 2;
+    int logo = with_logo;
+    for (unsigned int y = 0; y < p->height; y++) {
+        uint32_t *row = (uint32_t *)p->base + y * p->pitch;
+        if (ksceKernelCopyToUser(row, black_row, p->width * 4) < 0)
+            break;
+        if (logo && y >= top && y < top + LOGO_H) {
+            const unsigned char *from = logo_pixels + (y - top) * LOGO_W;
+            for (int x = 0; x < LOGO_W; x++)
+                logo_row[x] = logo_colors[from[x]];
+            if (ksceKernelCopyToUser(row + left, logo_row, sizeof(logo_row)) < 0)
+                break;
+        }
+    }
 }
 
 static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, int sync) {
@@ -51,9 +74,7 @@ static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, i
         if ((int32_t)(until - (uint32_t)ksceKernelGetSystemTimeWide()) <= 0) {
             covering = 0;
         } else if (pid == shell_pid) {
-            for (unsigned int y = 0; y < p->height; y++)
-                if (ksceKernelCopyToUser((uint32_t *)p->base + y * p->pitch, black_row, p->width * 4) < 0)
-                    break;
+            paint(p);
         } else if (pid != asked_by && pid != gone_pid && pid != KERNEL_PID) {
             covering = 0;                   // the next app is on screen
         }
@@ -80,7 +101,7 @@ static int process_gone(SceUID pid, SceProcEventInvokeParam1 *a2, int a3) {
     if (watched && (pid == watched || pid == watched_kernel)) {
         watched = watched_kernel = 0;
         gone_pid = pid;
-        cover(shell_pid, AFTER_EXIT_MS);
+        cover(shell_pid, AFTER_EXIT_MS, 0);
     }
     return 0;
 }
@@ -105,7 +126,17 @@ int valCoverShow(unsigned int ms) {
     uint32_t state;
     ENTER_SYSCALL(state);
     gone_pid = 0;
-    cover(ksceKernelGetProcessId(), ms);
+    cover(ksceKernelGetProcessId(), ms, 0);
+    EXIT_SYSCALL(state);
+    return 0;
+}
+
+// The same, with the logo: for while the Vita is starting.
+int valCoverBoot(unsigned int ms) {
+    uint32_t state;
+    ENTER_SYSCALL(state);
+    gone_pid = 0;
+    cover(ksceKernelGetProcessId(), ms, 1);
     EXIT_SYSCALL(state);
     return 0;
 }
