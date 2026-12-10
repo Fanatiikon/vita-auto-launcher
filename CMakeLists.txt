@@ -13,5 +13,6 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O3 -std=gnu99")
 
+add_subdirectory(kernel)
 add_subdirectory(plugin)
 add_subdirectory(configurator)

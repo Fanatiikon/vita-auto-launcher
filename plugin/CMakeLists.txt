@@ -7,9 +7,12 @@ target_link_libraries(VitaAutoLauncherPlugin
   SceAppMgr_stub_weak
   SceIofilemgr_stub_weak
   SceCtrl_stub
+  ${CMAKE_BINARY_DIR}/kernel/stubs/libValCover_stub_weak.a
   k
   gcc
 )
+
+add_dependencies(VitaAutoLauncherPlugin stubs)
 
 set_target_properties(VitaAutoLauncherPlugin
   PROPERTIES LINK_FLAGS "-nostdlib"

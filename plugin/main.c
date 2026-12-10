@@ -2,12 +2,23 @@
 #include <taihen.h>
 #include <libk/string.h>
 #include <libk/stdio.h>
+#include "../kernel/valcover.h"
 
 #define CONFIG_PATH    "ux0:/data/VitaAutoLauncher/config.txt"
 #define DISABLE_PATH   "ux0:/data/VitaAutoLauncher/disabled"
+#define BOOT_NOTE_DIR  "ux0:/data/VitaAutoLauncher/boot"
+#define RETURN_PATH    "ux0:/data/VitaAutoLauncher/return"
+#define NO_COVER_PATH  "ux0:/data/VitaAutoLauncher/nocover"
+#define LAUNCHED_PATH  "ux0:/data/VitaAutoLauncher/launched"
+
+#define COVER_MAX_MS   3000      // the black cover never stays longer than this
 #define LIVEAREA_BUDDY "NPXS10079"
 #define TITLEID_LEN    9
 #define MAX_RUNNING    8
+
+#define POLL_US          100000  // how often the foreground app is checked (100 ms)
+#define EXIT_WAIT_POLLS  4       // checks on an empty LiveArea before redirecting (400 ms)
+#define LAUNCHED_POLLS   300     // how long to wait for an announced app to appear (30 s)
 
 #define BTN_SKIP       SCE_CTRL_SELECT
 #define BTN_DISABLE    (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER)
@@ -213,14 +224,200 @@ static int maybe_redirect(void) {
     return launch_titleid(titleid) ? 1 : -1;
 }
 
+// Tells the configured launcher that the Vita has just started: an empty file named
+// after its title ID, which the launcher can look for and delete.
+static void leave_boot_note(void) {
+    char titleid[10];
+    if (!read_config(titleid)) return;
+    char path[64];
+    sprintf(path, "%s/%s", BOOT_NOTE_DIR, titleid);
+    sceIoMkdir(BOOT_NOTE_DIR, 0777);
+    SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd >= 0)
+        sceIoClose(fd);
+}
+
+// ---- black cover over LiveArea while returning to the launcher ----
+// The painting is done by the optional kernel plugin, ValCover.skprx. Without it
+// these calls just fail and everything else works as before.
+
+// Whether a redirect would happen, so that covering the screen makes sense.
+static int cover_wanted(void) {
+    if (session_disabled || disabled_flag_exists()) return 0;
+    char titleid[10];
+    if (!read_config(titleid)) return 0;
+    SceUID fd = sceIoOpen(NO_COVER_PATH, SCE_O_RDONLY, 0);
+    if (fd >= 0) {                      // switched off by the user
+        sceIoClose(fd);
+        return 0;
+    }
+    return 1;
+}
+
+static void cover_stop(void) {
+    valCoverHide();
+}
+
+static void cover_start(void) {
+    uint32_t btns = buttons_held();
+    if ((btns & BTN_SKIP) || (btns & BTN_DISABLE) == BTN_DISABLE || !cover_wanted()) {
+        cover_stop();
+        return;
+    }
+    valCoverShow(COVER_MAX_MS);
+}
+
+// Asks the kernel to cover the screen the instant this game ends, without waiting
+// for us to notice.
+static void cover_watch(SceUID pid) {
+    static SceUID watching = -1;
+    if (pid == watching) return;
+    watching = pid;
+    char configured[10] = {0};
+    int is_launcher = read_config(configured) && strcmp(fg_game, configured) == 0;
+    valCoverWatch(!is_launcher && cover_wanted() ? pid : 0);
+}
+
+// ---- cover as soon as LiveArea asks for the game to be closed ----
+// LiveArea starts animating before the game has finished shutting down, so waiting
+// for that shows a glimpse of it. These hooks see the request itself.
+
+#define CLOSE_HOOKS 6
+
+static const uint32_t close_nids[CLOSE_HOOKS] = {
+    0x54368A0B,     // sceAppMgrDestroyAppByAppId
+    0xEB318002,     // _sceAppMgrDestroyAppByName
+    0x4570DC15,     // sceAppMgrDestroyAppByName
+    0x3EF143BF,     // sceAppMgrDestroyOtherApp
+    0xDC70C5F7,     // sceAppMgrDestroyOtherAppByAppIdForShell
+    0x5420D23C,     // sceAppMgrDestroyOtherAppByPidForShell
+};
+static SceUID close_hooks[CLOSE_HOOKS] = { -1, -1, -1, -1, -1, -1 };
+static tai_hook_ref_t close_refs[CLOSE_HOOKS];
+
+static void app_closing(void) {
+    char configured[10] = {0};
+    if (fg_pid <= 0 || !read_config(configured) || strcmp(fg_game, configured) == 0)
+        return;                     // not closing a game
+    cover_start();
+}
+
+#define CLOSE_HOOK(n) \
+    static int close_hook_##n(int a, int b, int c, int d) { \
+        app_closing(); \
+        return TAI_CONTINUE(int, close_refs[n], a, b, c, d); \
+    }
+CLOSE_HOOK(0) CLOSE_HOOK(1) CLOSE_HOOK(2) CLOSE_HOOK(3) CLOSE_HOOK(4) CLOSE_HOOK(5)
+
+static void install_close_hooks(void) {
+    const void *funcs[CLOSE_HOOKS] = { close_hook_0, close_hook_1, close_hook_2,
+                                       close_hook_3, close_hook_4, close_hook_5 };
+    for (int i = 0; i < CLOSE_HOOKS; i++) {
+        close_hooks[i] = taiHookFunctionImport(&close_refs[i], "SceShell", TAI_ANY_LIBRARY,
+                                               close_nids[i], funcs[i]);
+    }
+}
+
+static void release_close_hooks(void) {
+    for (int i = 0; i < CLOSE_HOOKS; i++) {
+        if (close_hooks[i] >= 0)
+            taiHookRelease(close_hooks[i], close_refs[i]);
+        close_hooks[i] = -1;
+    }
+}
+
+// ---- black cover at startup ----
+// With the lock screen disabled, LiveArea is on show from startup until the launcher
+// opens. With a lock screen we must not cover anything: it has to be seen.
+
+#define BOOT_COVER_POLLS 150     // give up after 15 s, whatever happens
+#define BOOT_LAUNCH_MS   5000
+
+static int boot_covering = 0;
+
+static int lock_screen_disabled(void) {
+    tai_module_info_t info;
+    info.size = sizeof(info);
+    if (taiGetModuleInfo("nolockscreen", &info) >= 0) return 1;
+    info.size = sizeof(info);
+    return taiGetModuleInfo("NoLockScreen", &info) >= 0;
+}
+
+// Called on every check until the launcher has been started.
+static void boot_cover(void) {
+    static int polls = 0;
+    if (polls > BOOT_COVER_POLLS) return;
+    uint32_t btns = buttons_held();
+    if (++polls > BOOT_COVER_POLLS ||
+        (btns & BTN_SKIP) || (btns & BTN_DISABLE) == BTN_DISABLE) {
+        polls = BOOT_COVER_POLLS + 1;       // stay off from now on
+        if (boot_covering) cover_stop();
+        boot_covering = 0;
+        return;
+    }
+    if (lock_screen_disabled() && cover_wanted()) {
+        valCoverShow(1000);
+        boot_covering = 1;
+    }
+}
+
+// A launcher can name the app it is about to start, by writing its title ID to
+// LAUNCHED_PATH. Without that, an app sent to the background while still loading is
+// never seen on screen, and closing it goes unnoticed. Returns 1 once that app is
+// running, having made it the tracked game.
+static int adopt_launched(void) {
+    static char expected[10];
+    static int polls_left = 0;
+
+    SceUID fd = sceIoOpen(LAUNCHED_PATH, SCE_O_RDONLY, 0);
+    if (fd >= 0) {
+        char id[10] = {0};
+        int n = sceIoRead(fd, id, TITLEID_LEN);
+        sceIoClose(fd);
+        sceIoRemove(LAUNCHED_PATH);
+        if (n == TITLEID_LEN) {
+            memcpy(expected, id, sizeof(expected));
+            polls_left = LAUNCHED_POLLS;
+        }
+    }
+    if (polls_left <= 0) return 0;
+    polls_left--;
+
+    char old_game[10];
+    SceUID old_pid = fg_pid;
+    memcpy(old_game, fg_game, sizeof(old_game));
+    memcpy(fg_game, expected, sizeof(fg_game));
+    fg_pid = -1;
+    if (is_fg_game_alive() == 1) {
+        polls_left = 0;
+        return 1;
+    }
+    memcpy(fg_game, old_game, sizeof(fg_game));
+    fg_pid = old_pid;
+    return 0;
+}
+
 static int launcher_thread(SceSize args, void *argp) {
+    int boot_noted = 0;
+    valCoverSetShell();
+    install_close_hooks();
+    sceIoRemove(RETURN_PATH);       // a leftover from before the reboot
+    sceIoRemove(LAUNCHED_PATH);
     State state = STATE_INIT;
     SceInt32 appId = 0;
     char appName[16];
     SceUID pid;
 
     while (!stop_requested) {
-        sceKernelDelayThread(200000);
+        sceKernelDelayThread(POLL_US);
+
+        if (state == STATE_INIT) {
+            boot_cover();
+        } else if (adopt_launched()) {
+            state = STATE_IN_GAME;
+            livearea_stable = 0;
+            cover_watch(fg_pid);
+        }
 
         appId = 0;
         int foreground_count = sceAppMgrGetRunningAppIdListForShell(&appId, 1);
@@ -250,12 +447,33 @@ static int launcher_thread(SceSize args, void *argp) {
         switch (state) {
         case STATE_INIT:
             if (strcmp(appName, LIVEAREA_BUDDY) == 0) {
-                if (maybe_redirect() >= 0)
+                if (!boot_noted) {          // once, even if the launch has to be retried
+                    leave_boot_note();
+                    boot_noted = 1;
+                }
+                if (boot_covering)          // last until the launcher draws
+                    valCoverShow(BOOT_LAUNCH_MS);
+                int result = maybe_redirect();
+                if (result != 1 && boot_covering)
+                    cover_stop();
+                if (result >= 0)
                     state = STATE_LAUNCHER_ACTIVE;
             }
             break;
 
         case STATE_LAUNCHER_ACTIVE: {
+            // System apps are normally ignored. If the launcher opened one and left
+            // the return note, track it like a game. Removing the note succeeds once.
+            if (strncmp(appName, "NPXS", 4) == 0 &&
+                strcmp(appName, LIVEAREA_BUDDY) != 0 &&
+                sceIoRemove(RETURN_PATH) >= 0) {
+                memcpy(fg_game, appName, sizeof(fg_game));
+                fg_pid = pid;
+                livearea_stable = 0;
+                state = STATE_IN_GAME;
+                break;
+            }
+
             if (strcmp(appName, LIVEAREA_BUDDY) != 0 &&
                 strncmp(appName, "NPXS", 4) != 0) {
 
@@ -283,6 +501,7 @@ static int launcher_thread(SceSize args, void *argp) {
             if (strcmp(appName, fg_game) == 0) {
                 // fg_game is still the foreground app — reset stability counter.
                 livearea_stable = 0;
+                cover_watch(fg_pid);
                 break;
             }
             if (strcmp(appName, LIVEAREA_BUDDY) == 0) {
@@ -332,6 +551,7 @@ static int launcher_thread(SceSize args, void *argp) {
                     if (launcher_status == 1) {
                         // The configured launcher is still running/suspended.
                         livearea_stable = 0;
+                        cover_stop();
                         state = STATE_LAUNCHER_ACTIVE;
                         fg_game[0] = 0;
                         fg_pid = -1;
@@ -355,6 +575,7 @@ static int launcher_thread(SceSize args, void *argp) {
 
                 if (other_status == 1) {
                     livearea_stable = 0;
+                    cover_stop();
                     memcpy(fg_game, other, sizeof(fg_game));
                     fg_pid = other_pid;
                 } else if (other_status < 0) {
@@ -364,9 +585,13 @@ static int launcher_thread(SceSize args, void *argp) {
                     // Complete scan found no other app. Wait briefly in case
                     // a new launch is still in flight.
                     livearea_stable++;
-                    if (livearea_stable >= 5) { // 5 × 200ms = 1 second
+                    if (livearea_stable == 1)
+                        cover_start();      // hide LiveArea from here on
+                    if (livearea_stable >= EXIT_WAIT_POLLS) {
                         livearea_stable = 0;
                         int redirect_result = maybe_redirect();
+                        if (redirect_result != 1)
+                            cover_stop();   // nothing is coming: show LiveArea
                         if (redirect_result >= 0) {
                             state = STATE_LAUNCHER_ACTIVE;
                             fg_game[0] = 0;
@@ -377,6 +602,7 @@ static int launcher_thread(SceSize args, void *argp) {
             } else if (strncmp(appName, "NPXS", 4) != 0) {
                 // A different non-system app is now foreground — track it.
                 livearea_stable = 0;
+                cover_stop();
                 memcpy(fg_game, appName, sizeof(fg_game));
                 fg_pid = pid;
             }
@@ -392,6 +618,7 @@ void _start() __attribute__((weak, alias("module_start")));
 
 int module_start(SceSize argc, const void *args) {
     stop_requested = 0;
+
     launcher_thread_id = sceKernelCreateThread(
         "val_thread", launcher_thread, 0x40, 0x40000, 0, 0, NULL
     );
@@ -416,6 +643,7 @@ int module_stop(SceSize argc, const void *args) {
         sceKernelDeleteThread(launcher_thread_id);
         launcher_thread_id = -1;
     }
+    release_close_hooks();
 
     return SCE_KERNEL_STOP_SUCCESS;
 }
