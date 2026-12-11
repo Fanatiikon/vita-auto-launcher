@@ -7,6 +7,7 @@ target_link_libraries(VitaAutoLauncherPlugin
   SceAppMgr_stub_weak
   SceIofilemgr_stub_weak
   SceCtrl_stub
+  SceVshBridge_stub
   ${CMAKE_BINARY_DIR}/kernel/stubs/libValCover_stub_weak.a
   k
   gcc

@@ -2,7 +2,26 @@
 #include <taihen.h>
 #include <libk/string.h>
 #include <libk/stdio.h>
+#include <psp2/vshbridge.h>
 #include "../kernel/valcover.h"
+
+// ValCover.skprx is optional. Calling into it when it isn't installed crashes, which
+// here means crashing the home screen, so every call looks for it first.
+static int cover_installed(void) {
+    static int installed = -1;
+    if (installed < 0) {
+        int found[2] = { 0, 0 };
+        installed = _vshKernelSearchModuleByName("ValCover", found) >= 0;
+    }
+    return installed;
+}
+static int cover_version;       // 0: none, or an older one
+
+#define valCoverSetShell() (cover_installed() ? valCoverSetShell() : -1)
+#define valCoverShow(ms) (cover_installed() ? valCoverShow(ms) : -1)
+#define valCoverBoot(ms) (cover_installed() ? valCoverBoot(ms) : -1)
+#define valCoverHide() (cover_installed() ? valCoverHide() : -1)
+#define valCoverWatch(pid) (cover_installed() ? valCoverWatch(pid) : -1)
 
 #define CONFIG_PATH    "ux0:/data/VitaAutoLauncher/config.txt"
 #define DISABLE_PATH   "ux0:/data/VitaAutoLauncher/disabled"
@@ -385,7 +404,7 @@ static void release_close_hooks(void) {
 // Needs ValCover.skprx, which watches the button.
 
 static void ps_twice(void) {
-    if (valCoverPsTwice() != 1 || session_disabled || disabled_flag_exists())
+    if (cover_version < VALCOVER_VERSION || valCoverPsTwice() != 1 || session_disabled || disabled_flag_exists())
         return;
     char titleid[10];
     if (!read_config(titleid))
@@ -518,7 +537,7 @@ static int adopt_launched(void) {
 
 static int launcher_thread(SceSize args, void *argp) {
     int boot_noted = 0;
-    valCoverSetShell();
+    cover_version = valCoverSetShell();
     install_close_hooks();
     sceIoRemove(RETURN_PATH);       // a leftover from before the reboot
     sceIoRemove(LAUNCHED_PATH);

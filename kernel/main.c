@@ -164,12 +164,14 @@ static const SceProcEventHandler handler = {
 };
 
 // SceShell calls this once, so we know whose screen to paint.
+#include "valcover.h"
+
 int valCoverSetShell(void) {
     uint32_t state;
     ENTER_SYSCALL(state);
     shell_pid = ksceKernelGetProcessId();
     EXIT_SYSCALL(state);
-    return hook < 0 ? hook : 0;
+    return hook < 0 ? hook : VALCOVER_VERSION;
 }
 
 // Black out LiveArea for up to this many milliseconds, or until another app draws.
@@ -179,7 +181,7 @@ int valCoverShow(unsigned int ms) {
     gone_pid = 0;
     cover(ksceKernelGetProcessId(), ms, 0);
     EXIT_SYSCALL(state);
-    return 0;
+    return VALCOVER_VERSION;
 }
 
 // The same, with the logo: for while the Vita is starting. Another app drawing doesn't

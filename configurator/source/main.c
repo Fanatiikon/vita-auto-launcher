@@ -4,6 +4,8 @@
 #include <string.h>
 #include <stdlib.h>
 
+#include "setup.h"
+
 #define CONFIG_PATH   "ux0:/data/VitaAutoLauncher/config.txt"
 #define DISABLE_PATH  "ux0:/data/VitaAutoLauncher/disabled"
 #define DATA_DIR      "ux0:/data/VitaAutoLauncher"
@@ -273,7 +275,12 @@ int main(void) {
     load_apps();
     rebuild_filter();
 
-    SceCtrlData old_pad = {0}, pad;
+    // nothing to configure until the plugin is there
+    if (!setup_installed())
+        setup_screen(pgf);
+
+    SceCtrlData old_pad, pad;
+    sceCtrlPeekBufferPositive(0, &old_pad, 1);
     int running = 1;
 
     while (running) {
@@ -333,6 +340,11 @@ int main(void) {
         if (pressed & SCE_CTRL_CROSS)
             running = 0;
 
+        if (pressed & SCE_CTRL_SQUARE) {
+            setup_screen(pgf);
+            sceCtrlPeekBufferPositive(0, &old_pad, 1);
+        }
+
         // ---- Draw ----
         vita2d_start_drawing();
         vita2d_clear_screen();
@@ -367,7 +379,7 @@ int main(void) {
 
         // Footer
         vita2d_pgf_draw_text(pgf, 24, SCREEN_H - 10, COL_DIM, 0.75f,
-            "Left/Right: Category   O: Select   Triangle: Toggle   X: Exit");
+            "Left/Right: Category   O: Select   Triangle: Toggle   Square: Install/Update   X: Exit");
 
         vita2d_end_drawing();
         vita2d_swap_buffers();
