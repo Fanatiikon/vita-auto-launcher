@@ -2,12 +2,13 @@
 
 // valCoverSetShell and valCoverShow return this. Older plugins return 0, and don't have
 // valCoverResume or valCoverPsTwice: calling those there crashes.
-#define VALCOVER_VERSION 6
+#define VALCOVER_VERSION 7
 #define VALCOVER_HAS_PS_TWICE 2     // from this version on
 #define VALCOVER_HAS_MENU     3
 #define VALCOVER_HAS_PS_HELD  4
 #define VALCOVER_HAS_PS_ONCE  5
 #define VALCOVER_HAS_LAUNCHER 6
+#define VALCOVER_HAS_AGAIN    7
 
 // what valCoverMenuResult returns
 enum { VALCOVER_MENU_WAITING, VALCOVER_MENU_RESUME, VALCOVER_MENU_CLOSE, VALCOVER_MENU_GONE,
@@ -41,3 +42,8 @@ int valCoverPsHeld(void);
 int valCoverLauncher(int pid);
 // Cover as soon as the app with this process ID ends. 0 stops watching.
 int valCoverWatch(int pid);
+// For an app that closes and opens again by itself as it starts (Adrenaline does, the first
+// time after the Vita starts): keeps the screen covered, over the app's own frames too,
+// until valCoverHide. Call it again and again while waiting. Returns 1 if the loading
+// picture is what is shown.
+int valCoverAgain(void);

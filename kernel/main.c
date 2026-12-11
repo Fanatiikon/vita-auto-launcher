@@ -24,6 +24,7 @@
 #define MAX_MS         5000
 #define BOOT_MAX_MS    9000      // starting up takes longer
 #define AFTER_EXIT_MS  3000
+#define AGAIN_MAX_MS   25000    // waiting for an app that is being started again
 #define RESUME_HOLD_MS 500       // how long LiveArea takes to get out of the way
 #define PS_TAP_US      400000    // a press of PS shorter than this is a tap
 #define PS_GAP_US      300000    // and a second one this soon makes it a double press
@@ -33,7 +34,6 @@
 #define WAKE_QUIET_US  1500000   // presses right after waking up are only to wake up
 // buttons that, pressed together with PS, make it something else (a screenshot, say)
 #define OTHER_BUTTONS  (0xFFFF | SCE_CTRL_VOLUP | SCE_CTRL_VOLDOWN)
-#define MENU_MAX_US    30000000  // the menu gives up by itself, so you are never stuck in it
 
 static tai_hook_ref_t set_ref;
 static SceUID hook = -1;
@@ -41,6 +41,10 @@ static SceUID proc_events = -1;
 
 static volatile SceUID shell_pid = 0;       // whose pictures get painted
 static volatile int    covering = 0;
+// The system dims the screen when the app being covered closes: the picture would dim and
+// come back, so after that it stays plain black until the cover ends.
+static volatile int black_now;
+
 static volatile SceUID asked_by = 0;        // its own pictures don't end the cover
 static volatile SceUID gone_pid = 0;        // nor do late ones from a closing app
 static volatile uint32_t until;             // microseconds, may wrap around
@@ -58,11 +62,16 @@ static volatile int ps_is_down = 0;
 static volatile uint32_t app_took_ps;       // when an app last said the button is its own
 static volatile int menu_open = 0;          // the Resume / Close menu is on screen
 static volatile int menu_row = 0;
+static volatile int sure_touched = 0;      // on "are you sure?": 1 finger on close it, 2 on go back
+static volatile int box_touched = 0;       // a finger is on the selected choice
+// A choice lights up for a moment before it happens: 1 on the menu, 2 and 3 "close it" and
+// "go back" on "are you sure?"
+static volatile int menu_flash = 0;
+#define FLASH_US 160000
 static volatile int menu_asking = 0;        // what will happen if you say yes
 static volatile int menu_result = VALCOVER_MENU_GONE;
 static volatile uint32_t menu_since;
 static uint32_t menu_line[MENU_W];
-static uint32_t frame_row[VALMENU_W];       // white, for the frame round the selection
 // the launcher's picture of the menu, if it left one for this game
 static ValMenuHeader shot;
 static char wanted_game[12];                // the menu has been asked for, for this game
@@ -89,6 +98,11 @@ static uint32_t *volatile shot_pixels = NULL;
 
 static volatile int resuming = 0;           // the cover is over a game on its way back
 
+static volatile int over_app;              // the cover goes over the app's own frames too
+static volatile int have_picture;          // the loading picture is in memory
+static volatile uint32_t picture_at;        // when it was loaded
+#define PICTURE_AGAIN_US 30000000   // not reused after longer than this: it may be another game's
+
 static void cover(SceUID by, unsigned int ms, int logo) {
     if (!shell_pid)
         return;
@@ -98,6 +112,8 @@ static void cover(SceUID by, unsigned int ms, int logo) {
         ms = MAX_MS;
     with_logo = logo;
     with_picture = 0;
+    over_app = 0;
+    black_now = 0;
     resuming = 0;
     asked_by = by;
     hold_until = (uint32_t)ksceKernelGetSystemTimeWide();
@@ -127,10 +143,6 @@ static void paint(const SceDisplayFrameBuf *p) {
 #define FRAME 4      // how thick the frame round the selection is
 
 // A piece of one line of the frame.
-static void white(uint32_t *row, int x, int w) {
-    ksceKernelCopyToUser(row + x, frame_row, w * 4);
-}
-
 // The launcher's picture, with a frame round what is selected.
 static void paint_16(const SceDisplayFrameBuf *p, const uint16_t *pixels) {
     for (int y = 0; y < VALMENU_H; y++) {
@@ -176,49 +188,165 @@ static void paint_packed(const SceDisplayFrameBuf *p) {
     }
 }
 
+// How much of this pixel is inside a box with rounded corners, from 0 to 16.
+static int inside(int x, int y, int w, int h, int round) {
+    if (x < 0 || y < 0 || x >= w || y >= h)
+        return 0;
+    int ex = x < w - 1 - x ? x : w - 1 - x;     // how far from the nearer side
+    int ey = y < h - 1 - y ? y : h - 1 - y;
+    if (ex >= round || ey >= round)
+        return 16;
+    int n = 0;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            int dx = round * 8 - (ex * 8 + 2 * i + 1), dy = round * 8 - (ey * 8 + 2 * j + 1);
+            n += dx * dx + dy * dy <= round * round * 64;
+        }
+    return n;
+}
+
+// Lights up a box with rounded corners, over what has been drawn.
+static void brighten(const SceDisplayFrameBuf *p, int left, int top, int w, int h, int round) {
+    static uint32_t line[VALMENU_W];
+    if (left < 0 || top < 0 || w <= 0 || h <= 0 || left + w > (int)p->width || top + h > (int)p->height || w > VALMENU_W)
+        return;
+    for (int y = 0; y < h; y++) {
+        int from_edge = y < h - 1 - y ? y : h - 1 - y;
+        int inset = 0;
+        if (from_edge < round) {
+            int dy = round - from_edge, across = 0;
+            while ((across + 1) * (across + 1) + dy * dy <= round * round)
+                across++;
+            inset = round - across;
+        }
+        int width = w - 2 * inset;
+        uint32_t *at = (uint32_t *)p->base + (top + y) * p->pitch + left + inset;
+        if (width <= 0)
+            continue;
+        if (ksceKernelCopyFromUser(line, at, width * 4) < 0)
+            return;
+        for (int x = 0; x < width; x++) {
+            uint32_t c = line[x];
+            uint32_t r = c & 0xFF, g = (c >> 8) & 0xFF, b = (c >> 16) & 0xFF;
+            r += ((255 - r) * 120) >> 8;
+            g += ((255 - g) * 120) >> 8;
+            b += ((255 - b) * 120) >> 8;
+            line[x] = 0xFF000000 | b << 16 | g << 8 | r;
+        }
+        if (ksceKernelCopyToUser(at, line, width * 4) < 0)
+            return;
+    }
+}
+
+// The white frame round the selection, with the same corners as what it goes round.
+static void frame_round(const SceDisplayFrameBuf *p, int left, int top, int w, int h, int round) {
+    static uint32_t line[VALMENU_W];
+    if (left < 0 || top < 0 || w <= 0 || h <= 0 || left + w > (int)p->width || top + h > (int)p->height || w > VALMENU_W)
+        return;
+    for (int y = 0; y < h; y++) {
+        uint32_t *at = (uint32_t *)p->base + (top + y) * p->pitch + left;
+        if (ksceKernelCopyFromUser(line, at, w * 4) < 0)
+            return;
+        for (int x = 0; x < w; x++) {
+            int part = inside(x, y, w, h, round) -
+                       inside(x - FRAME, y - FRAME, w - 2 * FRAME, h - 2 * FRAME, round - FRAME);
+            if (part <= 0)
+                continue;
+            uint32_t c = line[x];
+            uint32_t r = c & 0xFF, g = (c >> 8) & 0xFF, b = (c >> 16) & 0xFF;
+            r += (255 - r) * part / 16;
+            g += (255 - g) * part / 16;
+            b += (255 - b) * part / 16;
+            line[x] = 0xFF000000 | b << 16 | g << 8 | r;
+        }
+        if (ksceKernelCopyToUser(at, line, w * 4) < 0)
+            return;
+    }
+}
+
+// The same picture on a frame of another size, which an app that draws smaller frames
+// needs. Takes the nearest pixel.
+static void paint_packed_scaled(const SceDisplayFrameBuf *p) {
+    static uint32_t line[1024];
+    static uint32_t rows4[VALMENU_W * 4];       // its own, as another frame may be painted at once
+    int last_group = -1;
+    if (p->width > 1024)
+        return;
+    for (unsigned int y = 0; y < p->height; y++) {
+        int sy = y * VALMENU_H / p->height, group = sy / 4;
+        if (group != last_group) {
+            last_group = group;
+            const Square *square = packed + group * (VALMENU_W / 4);
+            for (int left = 0; left < VALMENU_W; left += 4, square++) {
+                uint32_t mix[4];
+                mix[0] = colour(square->from);
+                mix[3] = colour(square->to);
+                mix[1] = third(mix[0], mix[3]);
+                mix[2] = third(mix[3], mix[0]);
+                for (int i = 0; i < 16; i++)
+                    rows4[(i / 4) * VALMENU_W + left + (i & 3)] =
+                        mix[(square->picks[i / 4] >> (2 * (i & 3))) & 3];
+            }
+        }
+        const uint32_t *from = rows4 + (sy % 4) * VALMENU_W;
+        for (unsigned int x = 0; x < p->width; x++)
+            line[x] = from[x * VALMENU_W / p->width];
+        if (ksceKernelCopyToUser((uint32_t *)p->base + y * p->pitch, line, p->width * 4) < 0)
+            return;
+    }
+}
+
 static void paint_shot(const SceDisplayFrameBuf *p, const uint32_t *pixels) {
-    ValMenuBox b = shot.box[menu_row];          // checked when it was loaded
-    int left = b.x - FRAME - 2, right = b.x + b.w + 2;
-    int top = b.y - FRAME - 2, bottom = b.y + b.h + 2;
+    int row_now = menu_row;
+    ValMenuBox b = shot.box[row_now];           // checked when it was loaded
+    int round = row_now < 2 ? b.h / 2 : b.w * 15 / 100;     // buttons are pills, games are tiles
     const uint16_t *fewer = shot16;
     if (!pixels && fewer)
         paint_16(p, fewer);
-    for (int y = 0; y < VALMENU_H; y++) {
-        uint32_t *row = (uint32_t *)p->base + y * p->pitch;
-        if (pixels && ksceKernelCopyToUser(row, pixels + y * VALMENU_W, VALMENU_W * 4) < 0)
-            break;
-        if (y >= top && y < bottom + FRAME) {
-            if (y < top + FRAME || y >= bottom) {
-                white(row, left, right + FRAME - left);
-            } else {
-                white(row, left, FRAME);
-                white(row, right, FRAME);
-            }
-        }
-    }
+    if (pixels)
+        for (int y = 0; y < VALMENU_H; y++)
+            if (ksceKernelCopyToUser((uint32_t *)p->base + y * p->pitch, pixels + y * VALMENU_W, VALMENU_W * 4) < 0)
+                return;
+    int out = FRAME + 2;                        // a small gap between the two
+    frame_round(p, b.x - out, b.y - out, b.w + 2 * out, b.h + 2 * out, round + out);
+    if (menu_flash == 1 || box_touched)
+        brighten(p, b.x, b.y, b.w, b.h, round);
 }
 
 // The plain menu, or the "are you sure?", in the middle of a black screen.
 static void paint_menu(const SceDisplayFrameBuf *p) {
     const uint32_t *pixels = shot_pixels;
-    if (!menu_asking && (pixels || shot16) && p->width == VALMENU_W && p->height == VALMENU_H) {
+    int flash = menu_flash;
+    int sure = flash == 1 ? 0 : flash ? 1 : menu_asking != 0;    // stay put while lit
+    int lit = flash == 2 ? 1 : flash == 3 ? 2 : sure_touched;
+    if (!sure && (pixels || shot16) && p->width == VALMENU_W && p->height == VALMENU_H) {
         paint_shot(p, pixels);
         return;
     }
     unsigned int left = (p->width - MENU_W) / 2, top = (p->height - MENU_H) / 2;
-    const unsigned char *picture = menu_pixels[menu_asking ? 2 : menu_row ? 1 : 0];
+    const unsigned char *picture = menu_pixels[sure ? 2 : menu_row ? 1 : 0];
     for (unsigned int y = 0; y < p->height; y++) {
         uint32_t *row = (uint32_t *)p->base + y * p->pitch;
         if (ksceKernelCopyToUser(row, black_row, p->width * 4) < 0)
             break;
         if (y >= top && y < top + MENU_H) {
             const unsigned char *from = picture + (y - top) * MENU_W;
+            int line = y - top;
             for (int x = 0; x < MENU_W; x++)
                 menu_line[x] = menu_colors[from[x]];
+            if (sure && lit && line >= 142 && line < 188) {     // light up the one chosen
+                int start = lit == 1 ? 20 : MENU_W / 2 + 4;
+                for (int x = start; x < start + MENU_W / 2 - 24; x++)
+                    if (from[x] == picture[0] &&        // behind the words only
+                        inside(x - start, line - 142, MENU_W / 2 - 24, 46, 23) >= 8)
+                        menu_line[x] = 0xFF6E4A3A;
+            }
             if (ksceKernelCopyToUser(row + left, menu_line, sizeof(menu_line)) < 0)
                 break;
         }
     }
+    if (!sure && (flash == 1 || box_touched))
+        brighten(p, left + 60, top + 60 + (menu_row ? 62 : 0), MENU_W - 120, 50, 25);
 }
 
 
@@ -242,12 +370,25 @@ static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, i
         if ((int32_t)(until - (uint32_t)ksceKernelGetSystemTimeWide()) <= 0) {
             covering = 0;
         } else if (pid == shell_pid) {
-            if (with_picture && p->width == VALMENU_W && p->height == VALMENU_H)
+            int black = black_now;
+            if (with_picture && !black && p->width == VALMENU_W && p->height == VALMENU_H)
                 paint_packed(p);
             else
                 paint(p);
             if (with_logo)
                 logo_layer = index;
+        } else if (over_app) {
+            // An app started again draws frames of its own while it loads: they are covered
+            // too, whether it draws them itself or from the kernel, as Adrenaline may.
+            if (pid != KERNEL_PID)
+                black_now = 1;              // the app is drawing: the dim is about to start
+            int black = black_now;
+            if (with_picture && !black && p->width == VALMENU_W && p->height == VALMENU_H)
+                paint_packed(p);
+            else if (with_picture && !black)
+                paint_packed_scaled(p);
+            else
+                paint(p);
         } else if (with_logo) {
             // While starting up, the launcher shows blank frames before it is ready, and
             // the logo would blink. So it goes over those too, until the launcher calls
@@ -392,8 +533,11 @@ static void load_picture(void) {
         pack_rows(packed + (y / 4) * (VALMENU_W / 4));
         y += 4;
     }
-    if (y == VALMENU_H)
+    if (y == VALMENU_H) {
         with_picture = 1;
+        have_picture = 1;               // it stays in memory, for a start that has to be repeated
+        picture_at = (uint32_t)ksceKernelGetSystemTimeWide();
+    }
     ksceIoClose(fd);
     ksceIoRemove(VALCOVER_PICTURE);         // it was for this once
 }
@@ -435,6 +579,60 @@ static void load_shot(const char *game) {
 static int starting_app(void) {
     return covering && !with_logo && !resuming && asked_by != shell_pid &&
            (int32_t)(until - (uint32_t)ksceKernelGetSystemTimeWide()) > 0;
+}
+
+// ---- touching the menu ----
+
+// LiveArea reads the screen all the time, and we sit in the middle of that to hide the
+// touches from it. So that is where we see them too.
+static volatile int finger = -1;     // 1 down, 0 up, -1 waiting to see no finger at all
+static volatile int tapped_screen, tap_x, tap_y;
+
+static void note_touch(const SceTouchData *user) {
+    SceTouchData touch;
+    if (ksceKernelCopyFromUser(&touch, user, sizeof(touch)) < 0)
+        return;
+    if (touch.reportNum > 0) {
+        if (finger >= 0) {
+            tap_x = touch.report[0].x / 2;     // the panel is twice as fine as the screen
+            tap_y = touch.report[0].y / 2;
+            finger = 1;
+        }
+    } else {
+        if (finger == 1)
+            tapped_screen = 1;
+        finger = 0;
+    }
+}
+
+// Which choice is at this point of the screen: 0 Resume, 1 Close, 2 and up a game. -1: none.
+static int choice_at(int x, int y) {
+    if (shot_pixels || shot16) {            // the launcher's picture says where they are
+        for (int i = 0; i < 2 + (int)shot.count; i++) {
+            ValMenuBox b = shot.box[i];
+            if (x >= b.x - 6 && x < b.x + b.w + 6 && y >= b.y - 6 && y < b.y + b.h + 6)
+                return i;
+        }
+        return -1;
+    }
+    int left = (VALMENU_W - MENU_W) / 2, top = (VALMENU_H - MENU_H) / 2;     // the plain one
+    for (int i = 0; i < 2; i++) {
+        int row = top + 60 + i * 62;
+        if (x >= left + 60 && x < left + MENU_W - 60 && y >= row - 5 && y < row + 55)
+            return i;
+    }
+    return -1;
+}
+
+// 1 when a finger has just been lifted, with where it was. A finger that was already
+// down when the menu came up doesn't count.
+static int finger_lifted(int *x, int *y) {
+    if (!tapped_screen)
+        return 0;
+    tapped_screen = 0;
+    *x = tap_x;
+    *y = tap_y;
+    return 1;
 }
 
 static int ps_watch_thread(SceSize args, void *argp) {
@@ -504,9 +702,54 @@ static int ps_watch_thread(SceSize args, void *argp) {
             covering = 0;
         uint32_t pressed = pad.buttons & ~old_buttons;
         old_buttons = pad.buttons;
+        static uint32_t flash_since;
+        if (menu_flash && (!menu_open || now - flash_since >= FLASH_US))
+            menu_flash = 0;
+        if (menu_flash)
+            pressed = 0;
+        int was_asking = menu_asking, was_chosen = chosen;
+        int x, y;
+        int touched = 0, on_box = 0;                // show what the finger is on
+        if (finger == 1 && !chosen) {
+            if (menu_asking) {
+                int line = (VALMENU_H - MENU_H) / 2 + 164;
+                int half = VALMENU_W / 2;
+                if (tap_y >= line - 35 && tap_y < line + 35 && tap_x >= half - MENU_W / 2 && tap_x < half + MENU_W / 2)
+                    touched = tap_x < half ? 1 : 2;
+            } else {
+                int on = choice_at(tap_x, tap_y);
+                if (on >= 0) {
+                    menu_row = on;
+                    on_box = 1;
+                }
+            }
+        }
+        sure_touched = touched;
+        box_touched = on_box;
+        if (finger_lifted(&x, &y) && !chosen && !menu_flash && now - menu_since >= PS_GAP_US) {
+            if (menu_asking) {                      // "X: close it     O: go back"
+                int line = (VALMENU_H - MENU_H) / 2 + 164;
+                int half = VALMENU_W / 2;
+                if (y >= line - 35 && y < line + 35 && x >= half - MENU_W / 2 && x < half + MENU_W / 2) {
+                    if (x < half)
+                        chosen = menu_asking;
+                    else
+                        menu_asking = 0;
+                }
+            } else {
+                int hit = choice_at(x, y);
+                if (hit == 0) {
+                    menu_row = 0;
+                    chosen = VALCOVER_MENU_RESUME;
+                } else if (hit > 0) {
+                    menu_row = hit;
+                    menu_asking = hit == 1 ? VALCOVER_MENU_CLOSE : VALCOVER_MENU_GAME + hit - 2;
+                }
+            }
+        }
         if (!menu_open) {
             chosen = 0;
-        } else if (now - menu_since >= MENU_MAX_US || (down && !was_down && now - menu_since >= PS_GAP_US)) {
+        } else if (!menu_flash && down && !was_down && now - menu_since >= PS_GAP_US) {
             menu_result = VALCOVER_MENU_GONE;       // PS: you want LiveArea
             menu_open = 0;
         } else if (!chosen && menu_asking) {
@@ -538,14 +781,20 @@ static int ps_watch_thread(SceSize args, void *argp) {
                 else
                     menu_asking = menu_row == 1 ? VALCOVER_MENU_CLOSE : VALCOVER_MENU_GAME + menu_row - 2;
             }
-            if (pressed & SCE_CTRL_CIRCLE)
+            if (pressed & SCE_CTRL_CIRCLE) {
+                menu_row = 0;                       // so that Resume is what lights up
                 chosen = VALCOVER_MENU_RESUME;
-        } else if (!(pad.buttons & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE))) {
+            }
+        } else if (!menu_flash && !(pad.buttons & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE))) {
             // only once the button is let go, so that LiveArea never sees it
             gone_pid = 0;
             cover(shell_pid, MAX_MS, 0);
             menu_open = 0;
             menu_result = chosen;
+        }
+        if (menu_open && (menu_asking != was_asking || chosen != was_chosen)) {
+            flash_since = now;
+            menu_flash = !was_asking ? 1 : chosen && chosen != VALCOVER_MENU_RESUME ? 2 : 3;
         }
         was_down = down;
         // The picture is big: give its memory back, a moment after the menu has gone so
@@ -597,13 +846,14 @@ static void hide_touches(SceTouchData *user, int count) {
 }
 
 #define CTRL_HOOKS 8
-#define TOUCH_HOOKS 4
+#define TOUCH_HOOKS 8
 static const uint32_t ctrl_nids[CTRL_HOOKS] = {
     0xA9C3CED6, 0x15F81E8C, 0xA59454D3, 0x860BF292,     // sceCtrlPeekBufferPositive, 2, Ext, Ext2
     0x67E7AB83, 0xC4226A3E, 0xE2D99296, 0xA7178860,     // sceCtrlReadBufferPositive, 2, Ext, Ext2
 };
 static const uint32_t touch_nids[TOUCH_HOOKS] = {
     0xFF082DF0, 0x3AD3D0A1, 0x169A1D58, 0x39401BEA,     // sceTouchPeek, 2, sceTouchRead, 2
+    0x04440622, 0x2CF6D7E2, 0x93B5635B, 0x9F0ACAF9,     // PeekRegion, Ext, ReadRegion, Ext
 };
 static tai_hook_ref_t ctrl_refs[CTRL_HOOKS], touch_refs[TOUCH_HOOKS];
 static SceUID ctrl_ids[CTRL_HOOKS], touch_ids[TOUCH_HOOKS];
@@ -619,14 +869,21 @@ static SceUID ctrl_ids[CTRL_HOOKS], touch_ids[TOUCH_HOOKS];
         return got;                                                         \
     }
 #define TOUCH_HOOK(n)                                                       \
-    static int touch_hook_##n(SceUInt32 port, SceTouchData *data, SceUInt32 count) { \
-        int got = TAI_CONTINUE(int, touch_refs[n], port, data, count);      \
-        if (got > 0 && menu_blocks())                                       \
+    static int touch_hook_##n(SceUInt32 port, SceTouchData *data, SceUInt32 count, int d, int e, int f) { \
+        int got = TAI_CONTINUE(int, touch_refs[n], port, data, count, d, e, f);     /* the Region ones take more */ \
+        if (got > 0 && menu_blocks()) {                                     \
+            if (port == SCE_TOUCH_PORT_FRONT)                               \
+                note_touch(data + (got <= 64 ? got - 1 : 0));   /* the newest */ \
             hide_touches(data, got);                                        \
+        } else if (!menu_open) {                                            \
+            finger = -1;                                                    \
+            tapped_screen = 0;                                              \
+        }                                                                   \
         return got;                                                         \
     }
 CTRL_HOOK(0) CTRL_HOOK(1) CTRL_HOOK(2) CTRL_HOOK(3) CTRL_HOOK(4) CTRL_HOOK(5) CTRL_HOOK(6) CTRL_HOOK(7)
 TOUCH_HOOK(0) TOUCH_HOOK(1) TOUCH_HOOK(2) TOUCH_HOOK(3)
+TOUCH_HOOK(4) TOUCH_HOOK(5) TOUCH_HOOK(6) TOUCH_HOOK(7)
 
 // ---- cover when the launcher starts something ----
 // For a launcher that doesn't ask for the cover itself: we see it ask the system to start
@@ -678,7 +935,8 @@ static void unhook_launches(void) {
 static void hook_input(void) {
     const void *ctrl[CTRL_HOOKS] = { ctrl_hook_0, ctrl_hook_1, ctrl_hook_2, ctrl_hook_3,
                                      ctrl_hook_4, ctrl_hook_5, ctrl_hook_6, ctrl_hook_7 };
-    const void *touch[TOUCH_HOOKS] = { touch_hook_0, touch_hook_1, touch_hook_2, touch_hook_3 };
+    const void *touch[TOUCH_HOOKS] = { touch_hook_0, touch_hook_1, touch_hook_2, touch_hook_3,
+                                       touch_hook_4, touch_hook_5, touch_hook_6, touch_hook_7 };
     for (int i = 0; i < CTRL_HOOKS; i++)
         ctrl_ids[i] = taiHookFunctionExportForKernel(KERNEL_PID, &ctrl_refs[i], "SceCtrl",
                                                      TAI_ANY_LIBRARY, ctrl_nids[i], ctrl[i]);
@@ -752,7 +1010,9 @@ static int process_gone(SceUID pid, SceProcEventInvokeParam1 *a2, int a3) {
     if (watched && (pid == watched || pid == watched_kernel)) {
         watched = watched_kernel = 0;
         gone_pid = pid;
-        if (!(covering && with_logo))       // the logo is already up: leave it
+        if (covering && over_app)
+            black_now = 1;
+        if (!(covering && (with_logo || over_app)))     // the logo is already up: leave it
             cover(shell_pid, AFTER_EXIT_MS, 0);
     }
     return 0;
@@ -777,6 +1037,12 @@ int valCoverSetShell(void) {
 int valCoverShow(unsigned int ms) {
     uint32_t state;
     ENTER_SYSCALL(state);
+    if (over_app && covering) {         // covered over the app's frames: only valCoverHide ends it
+        if (ksceKernelGetProcessId() != shell_pid)
+            picture_wanted = 1;         // but a loading picture that is waiting is still taken
+        EXIT_SYSCALL(state);
+        return VALCOVER_VERSION;
+    }
     gone_pid = 0;
     SceUID by = ksceKernelGetProcessId();
     cover(by, ms, 0);
@@ -791,6 +1057,10 @@ int valCoverShow(unsigned int ms) {
 int valCoverBoot(unsigned int ms) {
     uint32_t state;
     ENTER_SYSCALL(state);
+    if (over_app && covering) {
+        EXIT_SYSCALL(state);
+        return 0;
+    }
     gone_pid = 0;
     cover(ksceKernelGetProcessId(), ms, 1);
     EXIT_SYSCALL(state);
@@ -812,9 +1082,40 @@ int valCoverResume(void) {
     return 0;
 }
 
+// An app that was just started closed at once and is being started again: keep the cover
+// up, with the same loading picture if it is a recent one, until the app is on screen.
+int valCoverAgain(void) {
+    uint32_t state;
+    ENTER_SYSCALL(state);
+    gone_pid = 0;
+    if (covering && with_picture && !with_logo) {   // already up with the picture: just keep it
+        until = (uint32_t)ksceKernelGetSystemTimeWide() + AGAIN_MAX_MS * 1000;
+        hold_until = until;
+        resuming = 1;
+        over_app = 1;
+        EXIT_SYSCALL(state);
+        return 1;
+    }
+    cover(ksceKernelGetProcessId(), MAX_MS, 0);
+    // Like going back to a game: the app draws a few frames before it is properly on
+    // screen, and that mustn't end the cover. valCoverFront shortens it once it is.
+    until = hold_until + AGAIN_MAX_MS * 1000;
+    hold_until = until;
+    resuming = 1;
+    over_app = 1;
+    int picture = have_picture && (uint32_t)ksceKernelGetSystemTimeWide() - picture_at < PICTURE_AGAIN_US;
+    with_picture = picture;
+    EXIT_SYSCALL(state);
+    return picture;
+}
+
 int valCoverHide(void) {
     uint32_t state;
     ENTER_SYSCALL(state);
+    if (over_app && covering && ksceKernelGetProcessId() != shell_pid) {    // only we can end it
+        EXIT_SYSCALL(state);
+        return 0;
+    }
     covering = 0;
     EXIT_SYSCALL(state);
     return 0;
@@ -847,8 +1148,6 @@ void _start() __attribute__((weak, alias("module_start")));
 int module_start(SceSize argc, const void *args) {
     for (int i = 0; i < 1024; i++)
         black_row[i] = 0xFF000000;
-    for (int i = 0; i < VALMENU_W; i++)
-        frame_row[i] = 0xFFFFFFFF;
     hook = taiHookFunctionExportForKernel(KERNEL_PID, &set_ref, "SceDisplay",
                                           0x9FED47AC,   // SceDisplayForDriver
                                           0x16466675,   // ksceDisplaySetFrameBufInternal

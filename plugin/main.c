@@ -293,7 +293,19 @@ static int cover_wanted(void) {
     return 1;
 }
 
+// The first PSP app after the Vita starts has its cover held until it has stayed open:
+// cover_stop does nothing meanwhile, and cover_release ends it.
+static int psp_hold;
+static uint32_t psp_hold_since;
+#define PSP_HOLD_MAX_US 40000000    // never longer than this
+
 static void cover_stop(void) {
+    if (!psp_hold)
+        valCoverHide();
+}
+
+static void cover_release(void) {
+    psp_hold = 0;
     valCoverHide();
 }
 
@@ -321,8 +333,17 @@ static void cover_start(void) {
 
 // Asks the kernel to cover the screen the instant this game ends, without waiting
 // for us to notice.
+static SceUID watching = -1;
+
+// The launcher is on screen: a game ending behind it needs no cover, there is nothing of
+// LiveArea to hide. It is watched again once it is on screen.
+static void cover_unwatch(void) {
+    if (watching == 0) return;
+    watching = 0;
+    valCoverWatch(0);
+}
+
 static void cover_watch(SceUID pid) {
-    static SceUID watching = -1;
     if (pid == watching) return;
     watching = pid;
     char configured[10] = {0};
@@ -482,6 +503,14 @@ static int app_still_in_front(void) {
     return sceAppMgrGetRunningAppIdListForShell(&appId, 1) > 0 && appId != 0;
 }
 
+// The first request for the launcher can get lost while the system is still busy with the
+// PS press (seen with PSP games): ask again until it comes up.
+#define PS_RETRY_FIRST_US 1000000
+#define PS_RETRY_US       1200000
+#define PS_RETRIES        4
+static SceUInt64 ps_retry_at;
+static int ps_retries;
+
 static void ps_twice(void) {
     if (cover_version < VALCOVER_HAS_PS_TWICE || valCoverPsTwice() != 1 || session_disabled || disabled_flag_exists())
         return;
@@ -504,8 +533,27 @@ static void ps_twice(void) {
     }
     if (cover_wanted())
         cover_boot(COVER_MAX_MS);       // so LiveArea isn't seen on the way
-    if (!launch_titleid(titleid))
+    if (!launch_titleid(titleid)) {
         cover_stop();
+        return;
+    }
+    ps_retries = PS_RETRIES;
+    ps_retry_at = sceKernelGetSystemTimeWide() + PS_RETRY_FIRST_US;
+}
+
+// Called on every check with what is on screen.
+static void ps_retry(const char *front) {
+    if (!ps_retries || sceKernelGetSystemTimeWide() < ps_retry_at)
+        return;
+    char titleid[10];
+    int on_system = strcmp(front, LIVEAREA_BUDDY) == 0 || strncmp(front, "NPXS", 4) == 0;
+    if (!on_system || !read_config(titleid)) {      // it came up, or something else did
+        ps_retries = 0;
+        return;
+    }
+    ps_retries--;
+    ps_retry_at = sceKernelGetSystemTimeWide() + PS_RETRY_US;
+    launch_titleid(titleid);
 }
 
 // What was chosen in the menu.
@@ -640,6 +688,8 @@ static void count_play_time(const char *front) {
     }
 }
 
+static void psp_first_cover(const char *id);
+
 // A launcher can name the app it is about to start, by writing its title ID to
 // LAUNCHED_PATH. Without that, an app sent to the background while still loading is
 // never seen on screen, and closing it goes unnoticed. Returns 1 once that app is
@@ -661,6 +711,7 @@ static int adopt_launched(void) {
         if (n == TITLEID_LEN) {
             memcpy(expected, id, sizeof(expected));
             polls_left = LAUNCHED_POLLS;
+            psp_first_cover(id);
         }
     }
     if (polls_left <= 0) return 0;
@@ -678,6 +729,36 @@ static int adopt_launched(void) {
     memcpy(fg_game, old_game, sizeof(fg_game));
     fg_pid = old_pid;
     return 0;
+}
+
+// Adrenaline, and the PSP games made into bubbles for it, close at once the first time after
+// the Vita starts, as it loads itself, and open again by themselves. Wait for that behind the
+// cover, instead of taking the user to the launcher. If it does not, ask for it ourselves.
+#define PSP_EARLY_US 5000000
+static char started_name[10];       // the game we last noted the start of
+static SceUInt64 started_at;
+static int tried_again;
+static int noted_start;           // the start of the game we are in has been noted
+static int psp_first = 1;         // the first PSP app since the Vita started may close and reopen
+static int died_early;            // it did, and we are waiting for it to come back
+#define PSP_STABLE_US 5000000     // open this long, it has finished loading
+static int again_left;            // requests to reopen it that are still to be made
+static SceUInt64 again_at;
+#define PSP_AGAIN_FIRST_US 3000000      // it normally reopens itself in this time
+#define PSP_AGAIN_US       2500000
+#define PSP_AGAINS         2
+
+
+// The first PSP app after the Vita starts draws frames that look like the wallpaper, then
+// closes and opens again. Cover it from before it starts, until it has stayed open.
+static void psp_first_cover(const char *id) {
+    if (!psp_first || strncmp(id, "PSPEMU", 6) != 0 || cover_version < VALCOVER_HAS_AGAIN || !cover_wanted())
+        return;
+    if (!psp_hold) {
+        psp_hold = 1;
+        psp_hold_since = sceKernelGetSystemTimeWide();
+    }
+    valCoverAgain();
 }
 
 static int launcher_thread(SceSize args, void *argp) {
@@ -710,6 +791,13 @@ static int launcher_thread(SceSize args, void *argp) {
 
         exit_wait_polls();              // notes when a new game is first tracked
 
+        if (psp_hold) {                 // the first PSP app: keep it covered all the way
+            if (!psp_first || sceKernelGetSystemTimeWide() - psp_hold_since > PSP_HOLD_MAX_US)
+                cover_release();
+            else
+                valCoverAgain();
+        }
+
         appId = 0;
         int foreground_count = sceAppMgrGetRunningAppIdListForShell(&appId, 1);
 
@@ -736,6 +824,9 @@ static int launcher_thread(SceSize args, void *argp) {
         }
 
         count_play_time(appName);
+        ps_retry(appName);
+        if (state != STATE_INIT && strncmp(appName, "PSPEMU", 6) == 0)
+            psp_first_cover(appName);   // the first PSP app is kept covered from its first sight
 
         switch (state) {
         case STATE_INIT:
@@ -755,6 +846,7 @@ static int launcher_thread(SceSize args, void *argp) {
             break;
 
         case STATE_LAUNCHER_ACTIVE: {
+            noted_start = 0;
             // System apps are normally ignored. If the launcher opened one and left
             // the return note, track it like a game. Removing the note succeeds once.
             if (strncmp(appName, "NPXS", 4) == 0 &&
@@ -784,13 +876,32 @@ static int launcher_thread(SceSize args, void *argp) {
                     memcpy(fg_game, appName, sizeof(fg_game));
                     fg_pid = pid;
                     state = STATE_IN_GAME;
+                    if (strncmp(appName, "PSPEMU", 6) == 0)     // may close at once: cover that
+                        cover_watch(pid);
                 }
             }
             break;
         }
 
         case STATE_IN_GAME: {
+            if (!noted_start || strcmp(fg_game, started_name) != 0) {       // a new one
+                noted_start = 1;
+                again_left = 0;
+                memcpy(started_name, fg_game, sizeof(started_name));
+                started_at = sceKernelGetSystemTimeWide();
+                tried_again = 0;
+            }
             if (strcmp(appName, fg_game) == 0) {
+                if (again_left > 0 || died_early) {
+                    died_early = 0;
+                    started_at = sceKernelGetSystemTimeWide();      // counted from now
+                }
+                again_left = 0;
+                if (psp_first && strncmp(fg_game, "PSPEMU", 6) == 0 &&
+                    sceKernelGetSystemTimeWide() - started_at > PSP_STABLE_US) {
+                    psp_first = 0;              // it has stayed open: the cover can go
+                    cover_release();
+                }
                 // fg_game is still the foreground app — reset stability counter.
                 livearea_stable = 0;
                 cover_watch(fg_pid);
@@ -874,11 +985,33 @@ static int launcher_thread(SceSize args, void *argp) {
                 } else {
                     // Complete scan found no other app. Wait briefly in case
                     // a new launch is still in flight.
+                    if (!tried_again && strncmp(fg_game, "PSPEMU", 6) == 0 &&
+                        sceKernelGetSystemTimeWide() - started_at < PSP_EARLY_US) {
+                        tried_again = 1;
+                        died_early = 1;
+                        again_left = PSP_AGAINS;
+                        again_at = sceKernelGetSystemTimeWide() + PSP_AGAIN_FIRST_US;
+                        if (cover_version >= VALCOVER_HAS_AGAIN && cover_wanted())
+                            valCoverAgain();
+                        else
+                            cover_start();
+                    }
+                    if (again_left > 0) {           // the system may still be busy: ask again
+                        livearea_stable = 0;
+                        if (sceKernelGetSystemTimeWide() >= again_at) {
+                            again_left--;
+                            again_at = sceKernelGetSystemTimeWide() + PSP_AGAIN_US;
+                            launch_titleid(fg_game);
+                        }
+                        break;
+                    }
                     livearea_stable++;
                     if (livearea_stable == 1)
                         cover_start();      // hide LiveArea from here on
                     if (livearea_stable >= exit_wait_polls()) {
                         livearea_stable = 0;
+                        if (tried_again)        // the one that covers the app's own frames: let go
+                            cover_release();
                         if (cover_wanted())     // nothing else came: it is the launcher's turn
                             cover_boot(COVER_MAX_MS);
                         int redirect_result = maybe_redirect();
@@ -900,6 +1033,7 @@ static int launcher_thread(SceSize args, void *argp) {
                     // alone, as the launcher may be on its way back to that game.
                     livearea_stable = 0;
                     launcher_pid = pid;
+                    cover_unwatch();
                     if (is_fg_game_alive() == 0) {      // closed from the launcher
                         state = STATE_LAUNCHER_ACTIVE;
                         fg_game[0] = 0;
