@@ -12,12 +12,14 @@
 #include <psp2kern/kernel/cpu.h>
 #include <psp2kern/display.h>
 #include <psp2kern/ctrl.h>
+#include <psp2kern/io/fcntl.h>
 #include <psp2/touch.h>
 #include <psp2kern/kernel/sysclib.h>
 #include <taihen.h>
 #include "logo.h"
 #include "menu.h"
 #include "valcover.h"
+#include "valmenu.h"
 
 #define MAX_MS         5000
 #define BOOT_MAX_MS    9000      // starting up takes longer
@@ -47,9 +49,19 @@ static volatile int stopping = 0;
 static volatile int ps_twice = 0;           // PS was pressed twice, and nobody has asked yet
 static volatile int menu_open = 0;          // the Resume / Close menu is on screen
 static volatile int menu_row = 0;
+static volatile int menu_asking = 0;        // what will happen if you say yes
 static volatile int menu_result = VALCOVER_MENU_GONE;
 static volatile uint32_t menu_since;
 static uint32_t menu_line[MENU_W];
+static uint32_t frame_row[VALMENU_W];       // white, for the frame round the selection
+// the launcher's picture of the menu, if it left one for this game
+static ValMenuHeader shot;
+static char wanted_game[12];                // the menu has been asked for, for this game
+static volatile int menu_wanted = 0;
+static volatile int picture_wanted = 0;     // look for a picture to show instead of black
+static volatile int with_picture = 0;       // and this one has been loaded
+static SceUID shot_block = -1;
+static uint32_t *volatile shot_pixels = NULL;
 
 static void cover(SceUID by, unsigned int ms, int logo) {
     if (!shell_pid)
@@ -59,6 +71,7 @@ static void cover(SceUID by, unsigned int ms, int logo) {
     else if (ms > MAX_MS)
         ms = MAX_MS;
     with_logo = logo;
+    with_picture = 0;
     asked_by = by;
     hold_until = (uint32_t)ksceKernelGetSystemTimeWide();
     until = hold_until + ms * 1000;
@@ -84,10 +97,42 @@ static void paint(const SceDisplayFrameBuf *p) {
     }
 }
 
-// The menu in the middle of a black screen.
+#define FRAME 4      // how thick the frame round the selection is
+
+// A piece of one line of the frame.
+static void white(uint32_t *row, int x, int w) {
+    ksceKernelCopyToUser(row + x, frame_row, w * 4);
+}
+
+// The launcher's picture, with a frame round what is selected.
+static void paint_shot(const SceDisplayFrameBuf *p, const uint32_t *pixels) {
+    ValMenuBox b = shot.box[menu_row];          // checked when it was loaded
+    int left = b.x - FRAME - 2, right = b.x + b.w + 2;
+    int top = b.y - FRAME - 2, bottom = b.y + b.h + 2;
+    for (int y = 0; y < VALMENU_H; y++) {
+        uint32_t *row = (uint32_t *)p->base + y * p->pitch;
+        if (ksceKernelCopyToUser(row, pixels + y * VALMENU_W, VALMENU_W * 4) < 0)
+            break;
+        if (y >= top && y < bottom + FRAME) {
+            if (y < top + FRAME || y >= bottom) {
+                white(row, left, right + FRAME - left);
+            } else {
+                white(row, left, FRAME);
+                white(row, right, FRAME);
+            }
+        }
+    }
+}
+
+// The plain menu, or the "are you sure?", in the middle of a black screen.
 static void paint_menu(const SceDisplayFrameBuf *p) {
+    const uint32_t *pixels = shot_pixels;
+    if (!menu_asking && pixels && p->width == VALMENU_W && p->height == VALMENU_H) {
+        paint_shot(p, pixels);
+        return;
+    }
     unsigned int left = (p->width - MENU_W) / 2, top = (p->height - MENU_H) / 2;
-    const unsigned char *picture = menu_pixels[menu_row ? 1 : 0];
+    const unsigned char *picture = menu_pixels[menu_asking ? 2 : menu_row ? 1 : 0];
     for (unsigned int y = 0; y < p->height; y++) {
         uint32_t *row = (uint32_t *)p->base + y * p->pitch;
         if (ksceKernelCopyToUser(row, black_row, p->width * 4) < 0)
@@ -100,6 +145,12 @@ static void paint_menu(const SceDisplayFrameBuf *p) {
                 break;
         }
     }
+}
+
+static void paint_picture(const SceDisplayFrameBuf *p, const uint32_t *pixels) {
+    for (int y = 0; y < VALMENU_H; y++)
+        if (ksceKernelCopyToUser((uint32_t *)p->base + y * p->pitch, pixels + y * VALMENU_W, VALMENU_W * 4) < 0)
+            break;
 }
 
 static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, int sync) {
@@ -122,7 +173,11 @@ static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, i
         if ((int32_t)(until - (uint32_t)ksceKernelGetSystemTimeWide()) <= 0) {
             covering = 0;
         } else if (pid == shell_pid) {
-            paint(p);
+            const uint32_t *picture = shot_pixels;
+            if (with_picture && picture && p->width == VALMENU_W && p->height == VALMENU_H)
+                paint_picture(p, picture);
+            else
+                paint(p);
             if (with_logo)
                 logo_layer = index;
         } else if (with_logo) {
@@ -139,15 +194,85 @@ static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, i
     return TAI_CONTINUE(int, set_ref, head, index, p, sync);
 }
 
+static void drop_shot(void) {
+    shot_pixels = NULL;
+    if (shot_block >= 0)
+        ksceKernelFreeMemBlock(shot_block);
+    shot_block = -1;
+}
+
+// Memory for one screenful.
+static void *picture_memory(void) {
+    if (shot_block < 0)
+        shot_block = ksceKernelAllocMemBlock("valmenu", SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_RW,
+                                             (VALMENU_W * VALMENU_H * 4 + 0xFFF) & ~0xFFF, NULL);
+    void *base = NULL;
+    if (shot_block < 0 || ksceKernelGetMemBlockBase(shot_block, &base) < 0)
+        return NULL;
+    return base;
+}
+
+// The picture to show while an app loads, if the launcher left one.
+static void load_picture(void) {
+    const int bytes = VALMENU_W * VALMENU_H * 4;
+    SceUID fd = ksceIoOpen(VALCOVER_PICTURE, SCE_O_RDONLY, 0);
+    if (fd < 0)
+        return;
+    shot_pixels = NULL;
+    void *base = picture_memory();
+    if (base && ksceIoRead(fd, base, bytes) == bytes) {
+        shot_pixels = base;
+        with_picture = 1;
+    }
+    ksceIoClose(fd);
+    ksceIoRemove(VALCOVER_PICTURE);         // it was for this once
+}
+
+// Loads the launcher's picture, if there is one and it was made for this game.
+static void load_shot(const char *game) {
+    const int bytes = VALMENU_W * VALMENU_H * 4;
+    shot_pixels = NULL;
+    SceUID fd = ksceIoOpen(VALMENU_PATH, SCE_O_RDONLY, 0);
+    if (fd < 0)
+        return;
+    int good = ksceIoRead(fd, &shot, sizeof(shot)) == sizeof(shot) && shot.magic == VALMENU_MAGIC &&
+               strncmp(shot.game, game, 9) == 0 && shot.count <= VALMENU_GAMES;
+    // every frame has to be well inside the screen
+    for (unsigned int i = 0; good && i < 2 + shot.count; i++) {
+        ValMenuBox b = shot.box[i];
+        good = b.x >= 8 && b.y >= 8 && b.w <= VALMENU_W && b.h <= VALMENU_H &&
+               b.x + b.w <= VALMENU_W - 8 && b.y + b.h <= VALMENU_H - 8;
+    }
+    void *base = good ? picture_memory() : NULL;
+    if (base && ksceIoRead(fd, base, bytes) == bytes)
+        shot_pixels = base;
+    ksceIoClose(fd);
+}
+
 // Pressing PS while the screen is covered means you want to see LiveArea.
 // Pressing it twice means you want the launcher.
 static int ps_watch_thread(SceSize args, void *argp) {
     int was_down = 0, tapped = 0, chosen = 0;
-    uint32_t down_at = 0, tapped_at = 0, old_buttons = 0;
+    uint32_t down_at = 0, tapped_at = 0, old_buttons = 0, closed_at = 0;
     while (!stopping) {
         SceCtrlData pad;
         memset(&pad, 0, sizeof(pad));
         int down = ksceCtrlPeekBufferPositive(0, &pad, 1) > 0 && (pad.buttons & SCE_CTRL_PSBUTTON);
+        if (picture_wanted) {
+            picture_wanted = 0;
+            if (!menu_open && covering)
+                load_picture();
+        }
+        if (menu_wanted) {
+            with_picture = 0;
+            load_shot(wanted_game);
+            covering = 0;
+            menu_row = 0;
+            menu_asking = 0;
+            menu_since = (uint32_t)ksceKernelGetSystemTimeWide();
+            menu_open = 1;
+            menu_wanted = 0;
+        }
         uint32_t now = (uint32_t)ksceKernelGetSystemTimeWide();
         if (down && covering)
             covering = 0;
@@ -158,13 +283,35 @@ static int ps_watch_thread(SceSize args, void *argp) {
         } else if (now - menu_since >= MENU_MAX_US || (down && !was_down && now - menu_since >= PS_GAP_US)) {
             menu_result = VALCOVER_MENU_GONE;       // PS: you want LiveArea
             menu_open = 0;
-        } else if (!chosen) {
-            if (pressed & SCE_CTRL_UP)
-                menu_row = 0;
-            if (pressed & SCE_CTRL_DOWN)
-                menu_row = 1;
+        } else if (!chosen && menu_asking) {
+            // closing a game loses whatever wasn't saved, so ask first
             if (pressed & SCE_CTRL_CROSS)
-                chosen = menu_row ? VALCOVER_MENU_CLOSE : VALCOVER_MENU_RESUME;
+                chosen = menu_asking;
+            if (pressed & SCE_CTRL_CIRCLE)
+                menu_asking = 0;
+        } else if (!chosen) {
+            if (!shot_pixels) {                     // plain: one button above the other
+                if (pressed & SCE_CTRL_UP)
+                    menu_row = 0;
+                if (pressed & SCE_CTRL_DOWN)
+                    menu_row = 1;
+            } else {                                // two buttons, with the games below
+                int last = 1 + shot.count;
+                if ((pressed & SCE_CTRL_UP) && menu_row > 1)
+                    menu_row = 0;
+                if ((pressed & SCE_CTRL_DOWN) && menu_row < 2 && shot.count)
+                    menu_row = 2;
+                if ((pressed & SCE_CTRL_LEFT) && menu_row != 0 && menu_row != 2)
+                    menu_row--;
+                if ((pressed & SCE_CTRL_RIGHT) && menu_row != 1 && menu_row < last)
+                    menu_row++;
+            }
+            if (pressed & SCE_CTRL_CROSS) {
+                if (menu_row == 0)
+                    chosen = VALCOVER_MENU_RESUME;
+                else
+                    menu_asking = menu_row == 1 ? VALCOVER_MENU_CLOSE : VALCOVER_MENU_GAME + menu_row - 2;
+            }
             if (pressed & SCE_CTRL_CIRCLE)
                 chosen = VALCOVER_MENU_RESUME;
         } else if (!(pad.buttons & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE))) {
@@ -188,6 +335,12 @@ static int ps_watch_thread(SceSize args, void *argp) {
             }
         }
         was_down = down;
+        // The picture is big: give its memory back, a moment after the menu has gone so
+        // that it can't still be being drawn.
+        if (menu_open || (covering && with_picture && (int32_t)(until - now) > 0))
+            closed_at = now;
+        else if (shot_block >= 0 && now - closed_at > 500000)
+            drop_shot();
         ksceKernelDelayThread(20000);
     }
     return 0;
@@ -267,15 +420,16 @@ static void unhook_input(void) {
             taiHookReleaseForKernel(touch_ids[i], touch_refs[i]);
 }
 
-int valCoverMenu(void) {
+int valCoverMenu(const char *game) {
     uint32_t state;
     ENTER_SYSCALL(state);
-    if (hook >= 0 && shell_pid) {
-        covering = 0;
-        menu_row = 0;
+    if (hook >= 0 && shell_pid && !menu_open && !menu_wanted &&
+        ksceKernelCopyFromUser(wanted_game, game, 9) >= 0) {
+        // Our own thread opens it: reading a file takes more stack than a call from a
+        // program has to spare.
         menu_result = VALCOVER_MENU_WAITING;
-        menu_since = (uint32_t)ksceKernelGetSystemTimeWide();
-        menu_open = 1;
+        __sync_synchronize();
+        menu_wanted = 1;
     }
     EXIT_SYSCALL(state);
     return 0;
@@ -304,7 +458,8 @@ static int process_gone(SceUID pid, SceProcEventInvokeParam1 *a2, int a3) {
     if (watched && (pid == watched || pid == watched_kernel)) {
         watched = watched_kernel = 0;
         gone_pid = pid;
-        cover(shell_pid, AFTER_EXIT_MS, 0);
+        if (!(covering && with_logo))       // the logo is already up: leave it
+            cover(shell_pid, AFTER_EXIT_MS, 0);
     }
     return 0;
 }
@@ -329,7 +484,10 @@ int valCoverShow(unsigned int ms) {
     uint32_t state;
     ENTER_SYSCALL(state);
     gone_pid = 0;
-    cover(ksceKernelGetProcessId(), ms, 0);
+    SceUID by = ksceKernelGetProcessId();
+    cover(by, ms, 0);
+    if (by != shell_pid)
+        picture_wanted = 1;         // a launcher starting something
     EXIT_SYSCALL(state);
     return VALCOVER_VERSION;
 }
@@ -381,6 +539,8 @@ void _start() __attribute__((weak, alias("module_start")));
 int module_start(SceSize argc, const void *args) {
     for (int i = 0; i < 1024; i++)
         black_row[i] = 0xFF000000;
+    for (int i = 0; i < VALMENU_W; i++)
+        frame_row[i] = 0xFFFFFFFF;
     hook = taiHookFunctionExportForKernel(KERNEL_PID, &set_ref, "SceDisplay",
                                           0x9FED47AC,   // SceDisplayForDriver
                                           0x16466675,   // ksceDisplaySetFrameBufInternal
@@ -388,7 +548,7 @@ int module_start(SceSize argc, const void *args) {
     if (hook >= 0) {
         proc_events = ksceKernelRegisterProcEventHandler("valcover", &handler, 0);
         hook_input();
-        ps_thread = ksceKernelCreateThread("valcover_ps", ps_watch_thread, 0x40, 0x1000, 0, 0, NULL);
+        ps_thread = ksceKernelCreateThread("valcover_ps", ps_watch_thread, 0x40, 0x4000, 0, 0, NULL);
         if (ps_thread >= 0)
             ksceKernelStartThread(ps_thread, 0, NULL);
     }
@@ -405,6 +565,7 @@ int module_stop(SceSize argc, const void *args) {
     }
     if (hook >= 0)
         unhook_input();
+    drop_shot();
     if (proc_events >= 0)
         ksceKernelUnregisterProcEventHandler(proc_events);
     if (hook >= 0)

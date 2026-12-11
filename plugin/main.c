@@ -4,6 +4,7 @@
 #include <libk/stdio.h>
 #include <psp2/vshbridge.h>
 #include "../kernel/valcover.h"
+#include "../kernel/valmenu.h"
 
 // ValCover.skprx is optional. Calling into it when it isn't installed crashes, which
 // here means crashing the home screen, so every call looks for it first.
@@ -310,7 +311,7 @@ static void cover_start(void) {
         cover_stop();
         return;
     }
-    valCoverShow(COVER_MAX_MS);
+    cover_boot(COVER_MAX_MS);       // with the logo, if the launcher is PS5ita
 }
 
 // Asks the kernel to cover the screen the instant this game ends, without waiting
@@ -405,6 +406,52 @@ static void release_close_hooks(void) {
 
 static int menu_waiting = 0;
 
+// Whether a game asks for the extra memory that can only be had by closing apps such as
+// the launcher. Its param.sfo says so, in ATTRIBUTE2.
+static int needs_all_memory(const char *titleid) {
+    static unsigned char sfo[4096];
+    char path[64];
+    sprintf(path, "ux0:app/%s/sce_sys/param.sfo", titleid);
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0)
+        return 0;
+    int size = sceIoRead(fd, sfo, sizeof(sfo));
+    sceIoClose(fd);
+    if (size < 20 || memcmp(sfo, "\0PSF", 4) != 0)
+        return 0;
+    uint32_t keys, values, count;
+    memcpy(&keys, sfo + 8, 4);
+    memcpy(&values, sfo + 12, 4);
+    memcpy(&count, sfo + 16, 4);
+    for (uint32_t i = 0; i < count && 20 + 16 * (i + 1) <= (uint32_t)size; i++) {
+        uint16_t key;
+        uint32_t at, value;
+        memcpy(&key, sfo + 20 + 16 * i, 2);
+        memcpy(&at, sfo + 20 + 16 * i + 12, 4);
+        if (keys + key + 11 > (uint32_t)size || memcmp(sfo + keys + key, "ATTRIBUTE2", 11) != 0)
+            continue;
+        if (values + at + 4 > (uint32_t)size)
+            return 0;
+        memcpy(&value, sfo + values + at, 4);
+        return (value & 0x0C) != 0;
+    }
+    return 0;
+}
+
+// Whether the launcher is certainly closed. Paused behind a game it is missing from the
+// list of running apps, so ask the way we do about a paused game.
+static int launcher_closed(const char *titleid) {
+    char game[10];
+    SceUID game_pid = fg_pid;
+    memcpy(game, fg_game, sizeof(game));
+    memcpy(fg_game, titleid, sizeof(fg_game));
+    fg_pid = launcher_pid;
+    int alive = is_fg_game_alive();
+    memcpy(fg_game, game, sizeof(fg_game));
+    fg_pid = game_pid;
+    return alive == 0;
+}
+
 static void ps_twice(void) {
     if (cover_version < VALCOVER_HAS_PS_TWICE || valCoverPsTwice() != 1 || session_disabled || disabled_flag_exists())
         return;
@@ -412,20 +459,23 @@ static void ps_twice(void) {
     if (!read_config(titleid))
         return;
     // A game so big that it closed the launcher: there is no room to open it again
-    // beside the game, so ask what to do.
+    // beside the game, so ask what to do. (If you closed the launcher yourself and the
+    // game is an ordinary one, it is simply opened.)
     if (cover_version >= VALCOVER_HAS_MENU && fg_game[0] && strcmp(fg_game, titleid) != 0 &&
-        is_fg_game_alive() == 1 && scan_app_name(titleid) == 0) {
-        valCoverMenu();
+        is_fg_game_alive() == 1 && needs_all_memory(fg_game) && launcher_closed(titleid)) {
+        valCoverMenu(fg_game);
         menu_waiting = 1;
         return;
     }
     if (cover_wanted())
-        valCoverShow(COVER_MAX_MS);     // so LiveArea isn't seen on the way
+        cover_boot(COVER_MAX_MS);       // so LiveArea isn't seen on the way
     if (!launch_titleid(titleid))
         cover_stop();
 }
 
 // What was chosen in the menu.
+static void switch_game(int which);
+
 static void menu_answer(void) {
     if (!menu_waiting)
         return;
@@ -437,11 +487,42 @@ static void menu_answer(void) {
         valCoverResume();
         if (!fg_game[0] || !launch_titleid(fg_game))
             cover_stop();
+    } else if (choice >= VALCOVER_MENU_GAME) {
+        switch_game(choice - VALCOVER_MENU_GAME);
     } else if (choice == VALCOVER_MENU_CLOSE) {
         // once it is gone, the launcher is opened as after any closed game
         if (!fg_game[0] || sceAppMgrDestroyAppByName(fg_game) < 0)
             cover_stop();
     }
+}
+
+// Closes the paused game and starts another one from the menu's picture.
+static void switch_game(int which) {
+    ValMenuHeader menu;
+    char next[10] = {0};
+    SceUID fd = sceIoOpen(VALMENU_PATH, SCE_O_RDONLY, 0);
+    if (fd >= 0) {
+        if (sceIoRead(fd, &menu, sizeof(menu)) == sizeof(menu) && which >= 0 &&
+            which < VALMENU_GAMES && which < (int)menu.count)
+            memcpy(next, menu.ids[which], TITLEID_LEN);
+        sceIoClose(fd);
+    }
+    if (!next[0] || !fg_game[0] || sceAppMgrDestroyAppByName(fg_game) < 0) {
+        cover_stop();
+        return;
+    }
+    for (int i = 0; i < 50 && is_fg_game_alive() != 0; i++)     // wait until it has gone
+        sceKernelDelayThread(100000);
+    if (cover_wanted())
+        valCoverShow(COVER_MAX_MS);
+    memcpy(fg_game, next, sizeof(fg_game));
+    fg_pid = -1;
+    if (!launch_titleid(next)) {
+        cover_stop();               // the launcher is opened, as after any closed game
+        return;
+    }
+    for (int i = 0; i < 50 && is_fg_game_alive() != 1; i++)     // and until the new one is there
+        sceKernelDelayThread(100000);
 }
 
 // ---- black cover at startup ----
@@ -658,8 +739,7 @@ static int launcher_thread(SceSize args, void *argp) {
                 if (read_config(configured) &&
                     strcmp(appName, configured) == 0) {
                     // This is the launcher itself, not a game.
-                    if (launcher_pid < 0)
-                        launcher_pid = pid;
+                    launcher_pid = pid;         // a new one, if it was closed and reopened
                     break;
                 }
 

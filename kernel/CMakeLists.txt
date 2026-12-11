@@ -9,6 +9,7 @@ target_link_libraries(ValCover
   SceSysclibForDriver_stub
   SceProcEventForDriver_stub
   SceCtrlForDriver_stub
+  SceIofilemgrForDriver_stub
 )
 
 set_target_properties(ValCover

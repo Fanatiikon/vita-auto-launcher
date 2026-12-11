@@ -7,7 +7,8 @@
 #define VALCOVER_HAS_MENU     3
 
 // what valCoverMenuResult returns
-enum { VALCOVER_MENU_WAITING, VALCOVER_MENU_RESUME, VALCOVER_MENU_CLOSE, VALCOVER_MENU_GONE };
+enum { VALCOVER_MENU_WAITING, VALCOVER_MENU_RESUME, VALCOVER_MENU_CLOSE, VALCOVER_MENU_GONE,
+       VALCOVER_MENU_GAME = 16 };     // plus which one of the picture's games
 
 // SceShell calls this once, so the kernel knows whose screen to paint.
 int valCoverSetShell(void);
@@ -20,8 +21,9 @@ int valCoverResume(void);
 int valCoverBoot(unsigned int ms);
 // 1 if the PS button has been pressed twice quickly since the last call.
 int valCoverPsTwice(void);
-// Shows "Resume game / Close game" over LiveArea, which gets no buttons or touches meanwhile.
-int valCoverMenu(void);
+// Shows the pause menu over LiveArea, which gets no buttons or touches meanwhile. game is
+// the title ID of the paused game, to find a picture made for it (see valmenu.h).
+int valCoverMenu(const char *game);
 // Which was chosen. VALCOVER_MENU_WAITING until then.
 int valCoverMenuResult(void);
 // Cover as soon as the app with this process ID ends. 0 stops watching.
