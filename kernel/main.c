@@ -26,7 +26,12 @@
 #define AFTER_EXIT_MS  3000
 #define RESUME_HOLD_MS 1200      // how long LiveArea takes to get out of the way
 #define PS_TAP_US      400000    // a press of PS shorter than this is a tap
-#define PS_GAP_US      400000    // and a second one this soon makes it a double press
+#define PS_GAP_US      300000    // and a second one this soon makes it a double press
+#define PS_COVER_MS    1500      // black after a press, until the launcher or menu takes over
+#define PS_HOLD_US     900000
+#define WAKE_QUIET_US  1500000   // presses right after waking up are only to wake up
+// buttons that, pressed together with PS, make it something else (a screenshot, say)
+#define OTHER_BUTTONS  (0xFFFF | SCE_CTRL_VOLUP | SCE_CTRL_VOLDOWN)
 #define MENU_MAX_US    30000000  // the menu gives up by itself, so you are never stuck in it
 
 static tai_hook_ref_t set_ref;
@@ -46,7 +51,9 @@ static volatile int with_logo = 0;          // only while the Vita is starting
 static volatile int logo_layer = -1;        // where the logo was last painted
 static SceUID ps_thread = -1;
 static volatile int stopping = 0;
-static volatile int ps_twice = 0;           // PS was pressed twice, and nobody has asked yet
+static volatile int ps_asked = 0;           // PS was pressed once, and nobody has asked yet
+static volatile int ps_is_down = 0;
+static volatile uint32_t app_took_ps;       // when an app last said the button is its own
 static volatile int menu_open = 0;          // the Resume / Close menu is on screen
 static volatile int menu_row = 0;
 static volatile int menu_asking = 0;        // what will happen if you say yes
@@ -60,6 +67,13 @@ static char wanted_game[12];                // the menu has been asked for, for 
 static volatile int menu_wanted = 0;
 static volatile int picture_wanted = 0;     // look for a picture to show instead of black
 static volatile int with_picture = 0;       // and this one has been loaded
+// It is kept at half size, two bytes a dot, in memory that is ours from the start: taking
+// memory while an app is being launched left some without enough to start (C1-2569-2).
+#define SMALL_W (VALMENU_W / 2)
+#define SMALL_H (VALMENU_H / 2)
+static uint16_t small_picture[SMALL_W * SMALL_H];
+static uint32_t two_rows[VALMENU_W * 2];    // of the file, on their way in
+static uint32_t wide_row[VALMENU_W];        // a row on its way to the screen
 static SceUID shot_block = -1;
 static uint32_t *volatile shot_pixels = NULL;
 
@@ -147,10 +161,19 @@ static void paint_menu(const SceDisplayFrameBuf *p) {
     }
 }
 
-static void paint_picture(const SceDisplayFrameBuf *p, const uint32_t *pixels) {
-    for (int y = 0; y < VALMENU_H; y++)
-        if (ksceKernelCopyToUser((uint32_t *)p->base + y * p->pitch, pixels + y * VALMENU_W, VALMENU_W * 4) < 0)
+static void paint_picture(const SceDisplayFrameBuf *p) {
+    for (int y = 0; y < SMALL_H; y++) {
+        const uint16_t *from = small_picture + y * SMALL_W;
+        for (int x = 0; x < SMALL_W; x++) {
+            uint32_t v = from[x], r = v & 31, g = (v >> 5) & 63, b = v >> 11;
+            wide_row[2 * x] = wide_row[2 * x + 1] =
+                0xFF000000 | (b << 3 | b >> 2) << 16 | (g << 2 | g >> 4) << 8 | (r << 3 | r >> 2);
+        }
+        uint32_t *to = (uint32_t *)p->base + 2 * y * p->pitch;
+        if (ksceKernelCopyToUser(to, wide_row, sizeof(wide_row)) < 0 ||
+            ksceKernelCopyToUser(to + p->pitch, wide_row, sizeof(wide_row)) < 0)
             break;
+    }
 }
 
 static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, int sync) {
@@ -173,9 +196,8 @@ static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, i
         if ((int32_t)(until - (uint32_t)ksceKernelGetSystemTimeWide()) <= 0) {
             covering = 0;
         } else if (pid == shell_pid) {
-            const uint32_t *picture = shot_pixels;
-            if (with_picture && picture && p->width == VALMENU_W && p->height == VALMENU_H)
-                paint_picture(p, picture);
+            if (with_picture && p->width == VALMENU_W && p->height == VALMENU_H)
+                paint_picture(p);
             else
                 paint(p);
             if (with_logo)
@@ -214,16 +236,28 @@ static void *picture_memory(void) {
 
 // The picture to show while an app loads, if the launcher left one.
 static void load_picture(void) {
-    const int bytes = VALMENU_W * VALMENU_H * 4;
     SceUID fd = ksceIoOpen(VALCOVER_PICTURE, SCE_O_RDONLY, 0);
     if (fd < 0)
         return;
-    shot_pixels = NULL;
-    void *base = picture_memory();
-    if (base && ksceIoRead(fd, base, bytes) == bytes) {
-        shot_pixels = base;
-        with_picture = 1;
+    int y = 0;
+    while (y < SMALL_H && ksceIoRead(fd, two_rows, sizeof(two_rows)) == sizeof(two_rows)) {
+        uint16_t *to = small_picture + y * SMALL_W;
+        for (int x = 0; x < SMALL_W; x++) {
+            // four dots become one
+            uint32_t four[4] = { two_rows[2 * x], two_rows[2 * x + 1],
+                                 two_rows[VALMENU_W + 2 * x], two_rows[VALMENU_W + 2 * x + 1] };
+            uint32_t r = 0, g = 0, b = 0;
+            for (int i = 0; i < 4; i++) {
+                r += four[i] & 0xFF;
+                g += (four[i] >> 8) & 0xFF;
+                b += (four[i] >> 16) & 0xFF;
+            }
+            to[x] = r >> 5 | (g >> 4) << 5 | (b >> 5) << 11;
+        }
+        y++;
     }
+    if (y == SMALL_H)
+        with_picture = 1;
     ksceIoClose(fd);
     ksceIoRemove(VALCOVER_PICTURE);         // it was for this once
 }
@@ -249,11 +283,12 @@ static void load_shot(const char *game) {
     ksceIoClose(fd);
 }
 
-// Pressing PS while the screen is covered means you want to see LiveArea.
-// Pressing it twice means you want the launcher.
+// Pressing PS once means you want the launcher. Pressing it twice means you want
+// LiveArea, as does pressing it while the screen is covered.
 static int ps_watch_thread(SceSize args, void *argp) {
-    int was_down = 0, tapped = 0, chosen = 0;
-    uint32_t down_at = 0, tapped_at = 0, old_buttons = 0, closed_at = 0;
+    int was_down = 0, tapped = 0, chosen = 0, spoiled = 0;
+    uint32_t down_at = 0, tapped_at = 0, old_buttons = 0, closed_at = 0, quiet_until = 0;
+    uint32_t last = (uint32_t)ksceKernelGetSystemTimeWide();
     while (!stopping) {
         SceCtrlData pad;
         memset(&pad, 0, sizeof(pad));
@@ -274,6 +309,35 @@ static int ps_watch_thread(SceSize args, void *argp) {
             menu_wanted = 0;
         }
         uint32_t now = (uint32_t)ksceKernelGetSystemTimeWide();
+        ps_is_down = down;
+        if (now - last > 500000) {          // we were asleep
+            quiet_until = now + WAKE_QUIET_US;
+            tapped = 0;
+        }
+        last = now;
+        if (down && !was_down) {
+            down_at = now;
+            // a press that lifts the cover or the menu, or the second of two
+            spoiled = covering || menu_open || tapped || (int32_t)(quiet_until - now) > 0 ||
+                      now - app_took_ps < 200000;
+            tapped = 0;
+        }
+        if (down && (pad.buttons & OTHER_BUTTONS))
+            spoiled = 1;
+        if (!down && was_down && !spoiled && now - down_at < PS_TAP_US) {      // not held
+            tapped = 1;
+            tapped_at = now;
+            // The system is on its way to LiveArea already: hide that while we wait to
+            // see whether a second press follows, which lifts this again. The game may
+            // draw a few more times as it leaves, so that mustn't end it.
+            gone_pid = 0;
+            cover(shell_pid, PS_COVER_MS, 0);
+            hold_until += PS_HOLD_US;
+        }
+        if (tapped && !down && now - tapped_at >= PS_GAP_US) {      // no second one came
+            tapped = 0;
+            ps_asked = 1;
+        }
         if (down && covering)
             covering = 0;
         uint32_t pressed = pad.buttons & ~old_buttons;
@@ -321,23 +385,10 @@ static int ps_watch_thread(SceSize args, void *argp) {
             menu_open = 0;
             menu_result = chosen;
         }
-        if (down && !was_down) {
-            down_at = now;
-        } else if (!down && was_down) {
-            if (now - down_at >= PS_TAP_US) {               // held, for the quick menu
-                tapped = 0;
-            } else if (tapped && down_at - tapped_at < PS_GAP_US) {
-                tapped = 0;
-                ps_twice = 1;       // on letting go, so the press can't lift the cover
-            } else {
-                tapped = 1;
-                tapped_at = now;
-            }
-        }
         was_down = down;
         // The picture is big: give its memory back, a moment after the menu has gone so
         // that it can't still be being drawn.
-        if (menu_open || (covering && with_picture && (int32_t)(until - now) > 0))
+        if (menu_open)
             closed_at = now;
         else if (shot_block >= 0 && now - closed_at > 500000)
             drop_shot();
@@ -443,12 +494,22 @@ int valCoverMenuResult(void) {
     return result;
 }
 
-// Whether PS has been pressed twice since this was last asked.
+int valCoverPsHeld(void) {
+    uint32_t state;
+    ENTER_SYSCALL(state);
+    app_took_ps = (uint32_t)ksceKernelGetSystemTimeWide();
+    int result = ps_is_down;
+    EXIT_SYSCALL(state);
+    return result;
+}
+
+// Whether PS has been pressed (once) since this was last asked. The name is from when
+// it took two presses; launchers built then still link to it.
 int valCoverPsTwice(void) {
     uint32_t state;
     ENTER_SYSCALL(state);
-    int result = ps_twice;
-    ps_twice = 0;
+    int result = ps_asked;
+    ps_asked = 0;
     EXIT_SYSCALL(state);
     return result;
 }

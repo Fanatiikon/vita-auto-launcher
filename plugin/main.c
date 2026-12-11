@@ -372,7 +372,12 @@ static void app_closing(int which, int target) {
         if (is_other_process(target))
             return;
         break;
-    }                               // 3 closes every other app, the game included
+    case 3:                         // every other app, the game included
+        // A system app such as the browser does this to make room as it starts.
+        if (strncmp(fg_game, "NPXS", 4) == 0)
+            return;
+        break;
+    }
     cover_start();
 }
 
@@ -400,7 +405,8 @@ static void release_close_hooks(void) {
     }
 }
 
-// ---- PS pressed twice ----
+// ---- PS pressed once ----
+// (twice is left to the system, which shows LiveArea)
 // Brings the launcher up from anywhere. A game that is open stays paused behind it.
 // Needs ValCover.skprx, which watches the button.
 
