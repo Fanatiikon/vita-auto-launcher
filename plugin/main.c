@@ -403,16 +403,45 @@ static void release_close_hooks(void) {
 // Brings the launcher up from anywhere. A game that is open stays paused behind it.
 // Needs ValCover.skprx, which watches the button.
 
+static int menu_waiting = 0;
+
 static void ps_twice(void) {
-    if (cover_version < VALCOVER_VERSION || valCoverPsTwice() != 1 || session_disabled || disabled_flag_exists())
+    if (cover_version < VALCOVER_HAS_PS_TWICE || valCoverPsTwice() != 1 || session_disabled || disabled_flag_exists())
         return;
     char titleid[10];
     if (!read_config(titleid))
         return;
+    // A game so big that it closed the launcher: there is no room to open it again
+    // beside the game, so ask what to do.
+    if (cover_version >= VALCOVER_HAS_MENU && fg_game[0] && strcmp(fg_game, titleid) != 0 &&
+        is_fg_game_alive() == 1 && scan_app_name(titleid) == 0) {
+        valCoverMenu();
+        menu_waiting = 1;
+        return;
+    }
     if (cover_wanted())
         valCoverShow(COVER_MAX_MS);     // so LiveArea isn't seen on the way
     if (!launch_titleid(titleid))
         cover_stop();
+}
+
+// What was chosen in the menu.
+static void menu_answer(void) {
+    if (!menu_waiting)
+        return;
+    int choice = valCoverMenuResult();
+    if (choice == VALCOVER_MENU_WAITING)
+        return;
+    menu_waiting = 0;
+    if (choice == VALCOVER_MENU_RESUME) {
+        valCoverResume();
+        if (!fg_game[0] || !launch_titleid(fg_game))
+            cover_stop();
+    } else if (choice == VALCOVER_MENU_CLOSE) {
+        // once it is gone, the launcher is opened as after any closed game
+        if (!fg_game[0] || sceAppMgrDestroyAppByName(fg_game) < 0)
+            cover_stop();
+    }
 }
 
 // ---- black cover at startup ----
@@ -549,8 +578,10 @@ static int launcher_thread(SceSize args, void *argp) {
     while (!stop_requested) {
         sceKernelDelayThread(POLL_US);
 
-        if (state != STATE_INIT)
+        if (state != STATE_INIT) {
             ps_twice();
+            menu_answer();
+        }
 
         if (state == STATE_INIT) {
             boot_cover();

@@ -2,7 +2,12 @@
 
 // valCoverSetShell and valCoverShow return this. Older plugins return 0, and don't have
 // valCoverResume or valCoverPsTwice: calling those there crashes.
-#define VALCOVER_VERSION 2
+#define VALCOVER_VERSION 3
+#define VALCOVER_HAS_PS_TWICE 2     // from this version on
+#define VALCOVER_HAS_MENU     3
+
+// what valCoverMenuResult returns
+enum { VALCOVER_MENU_WAITING, VALCOVER_MENU_RESUME, VALCOVER_MENU_CLOSE, VALCOVER_MENU_GONE };
 
 // SceShell calls this once, so the kernel knows whose screen to paint.
 int valCoverSetShell(void);
@@ -15,5 +20,9 @@ int valCoverResume(void);
 int valCoverBoot(unsigned int ms);
 // 1 if the PS button has been pressed twice quickly since the last call.
 int valCoverPsTwice(void);
+// Shows "Resume game / Close game" over LiveArea, which gets no buttons or touches meanwhile.
+int valCoverMenu(void);
+// Which was chosen. VALCOVER_MENU_WAITING until then.
+int valCoverMenuResult(void);
 // Cover as soon as the app with this process ID ends. 0 stops watching.
 int valCoverWatch(int pid);

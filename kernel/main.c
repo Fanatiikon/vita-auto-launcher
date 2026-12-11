@@ -12,9 +12,12 @@
 #include <psp2kern/kernel/cpu.h>
 #include <psp2kern/display.h>
 #include <psp2kern/ctrl.h>
+#include <psp2/touch.h>
 #include <psp2kern/kernel/sysclib.h>
 #include <taihen.h>
 #include "logo.h"
+#include "menu.h"
+#include "valcover.h"
 
 #define MAX_MS         5000
 #define BOOT_MAX_MS    9000      // starting up takes longer
@@ -22,6 +25,7 @@
 #define RESUME_HOLD_MS 1200      // how long LiveArea takes to get out of the way
 #define PS_TAP_US      400000    // a press of PS shorter than this is a tap
 #define PS_GAP_US      400000    // and a second one this soon makes it a double press
+#define MENU_MAX_US    30000000  // the menu gives up by itself, so you are never stuck in it
 
 static tai_hook_ref_t set_ref;
 static SceUID hook = -1;
@@ -41,6 +45,11 @@ static volatile int logo_layer = -1;        // where the logo was last painted
 static SceUID ps_thread = -1;
 static volatile int stopping = 0;
 static volatile int ps_twice = 0;           // PS was pressed twice, and nobody has asked yet
+static volatile int menu_open = 0;          // the Resume / Close menu is on screen
+static volatile int menu_row = 0;
+static volatile int menu_result = VALCOVER_MENU_GONE;
+static volatile uint32_t menu_since;
+static uint32_t menu_line[MENU_W];
 
 static void cover(SceUID by, unsigned int ms, int logo) {
     if (!shell_pid)
@@ -75,12 +84,36 @@ static void paint(const SceDisplayFrameBuf *p) {
     }
 }
 
+// The menu in the middle of a black screen.
+static void paint_menu(const SceDisplayFrameBuf *p) {
+    unsigned int left = (p->width - MENU_W) / 2, top = (p->height - MENU_H) / 2;
+    const unsigned char *picture = menu_pixels[menu_row ? 1 : 0];
+    for (unsigned int y = 0; y < p->height; y++) {
+        uint32_t *row = (uint32_t *)p->base + y * p->pitch;
+        if (ksceKernelCopyToUser(row, black_row, p->width * 4) < 0)
+            break;
+        if (y >= top && y < top + MENU_H) {
+            const unsigned char *from = picture + (y - top) * MENU_W;
+            for (int x = 0; x < MENU_W; x++)
+                menu_line[x] = menu_colors[from[x]];
+            if (ksceKernelCopyToUser(row + left, menu_line, sizeof(menu_line)) < 0)
+                break;
+        }
+    }
+}
+
 static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, int sync) {
     // While the launcher starts, the screen is blanked for a couple of seconds. Leaving
     // that out keeps the last picture, the logo, on screen.
     if (covering && with_logo && head == 0 && index == logo_layer && (!p || !p->base) &&
         (int32_t)(until - (uint32_t)ksceKernelGetSystemTimeWide()) > 0)
         return 0;
+    if (menu_open && head == 0 && p && p->base &&
+        p->width >= 480 && p->width <= 960 && p->height >= 272 && p->height <= 544 &&
+        p->pitch >= p->width && p->pitch <= 1024 && ksceKernelGetProcessId() == shell_pid) {
+        paint_menu(p);
+        return TAI_CONTINUE(int, set_ref, head, index, p, sync);
+    }
     // The size limits keep us inside a normal Vita screen buffer.
     if (covering && head == 0 && p && p->base &&
         p->width >= 480 && p->width <= 960 && p->height >= 272 && p->height <= 544 &&
@@ -109,8 +142,8 @@ static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, i
 // Pressing PS while the screen is covered means you want to see LiveArea.
 // Pressing it twice means you want the launcher.
 static int ps_watch_thread(SceSize args, void *argp) {
-    int was_down = 0, tapped = 0;
-    uint32_t down_at = 0, tapped_at = 0;
+    int was_down = 0, tapped = 0, chosen = 0;
+    uint32_t down_at = 0, tapped_at = 0, old_buttons = 0;
     while (!stopping) {
         SceCtrlData pad;
         memset(&pad, 0, sizeof(pad));
@@ -118,6 +151,29 @@ static int ps_watch_thread(SceSize args, void *argp) {
         uint32_t now = (uint32_t)ksceKernelGetSystemTimeWide();
         if (down && covering)
             covering = 0;
+        uint32_t pressed = pad.buttons & ~old_buttons;
+        old_buttons = pad.buttons;
+        if (!menu_open) {
+            chosen = 0;
+        } else if (now - menu_since >= MENU_MAX_US || (down && !was_down && now - menu_since >= PS_GAP_US)) {
+            menu_result = VALCOVER_MENU_GONE;       // PS: you want LiveArea
+            menu_open = 0;
+        } else if (!chosen) {
+            if (pressed & SCE_CTRL_UP)
+                menu_row = 0;
+            if (pressed & SCE_CTRL_DOWN)
+                menu_row = 1;
+            if (pressed & SCE_CTRL_CROSS)
+                chosen = menu_row ? VALCOVER_MENU_CLOSE : VALCOVER_MENU_RESUME;
+            if (pressed & SCE_CTRL_CIRCLE)
+                chosen = VALCOVER_MENU_RESUME;
+        } else if (!(pad.buttons & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE))) {
+            // only once the button is let go, so that LiveArea never sees it
+            gone_pid = 0;
+            cover(shell_pid, MAX_MS, 0);
+            menu_open = 0;
+            menu_result = chosen;
+        }
         if (down && !was_down) {
             down_at = now;
         } else if (!down && was_down) {
@@ -135,6 +191,102 @@ static int ps_watch_thread(SceSize args, void *argp) {
         ksceKernelDelayThread(20000);
     }
     return 0;
+}
+
+// ---- while the menu is open, LiveArea must not react to buttons or touches underneath
+
+static int menu_blocks(void) {
+    return menu_open && ksceKernelGetProcessId() == shell_pid;
+}
+
+// Empties what was just handed to LiveArea, all but the PS button.
+static void hide_buttons(SceCtrlData *user, int count) {
+    for (int i = 0; i < count && i < 64; i++) {
+        SceCtrlData d;
+        if (ksceKernelCopyFromUser(&d, user + i, sizeof(d)) < 0)
+            return;
+        d.buttons &= SCE_CTRL_PSBUTTON;
+        d.lx = d.ly = d.rx = d.ry = 127;
+        ksceKernelCopyToUser(user + i, &d, sizeof(d));
+    }
+}
+
+static void hide_touches(SceTouchData *user, int count) {
+    SceUInt32 none = 0;
+    for (int i = 0; i < count && i < 64; i++)
+        ksceKernelCopyToUser(&user[i].reportNum, &none, sizeof(none));
+}
+
+#define CTRL_HOOKS 8
+#define TOUCH_HOOKS 4
+static const uint32_t ctrl_nids[CTRL_HOOKS] = {
+    0xA9C3CED6, 0x15F81E8C, 0xA59454D3, 0x860BF292,     // sceCtrlPeekBufferPositive, 2, Ext, Ext2
+    0x67E7AB83, 0xC4226A3E, 0xE2D99296, 0xA7178860,     // sceCtrlReadBufferPositive, 2, Ext, Ext2
+};
+static const uint32_t touch_nids[TOUCH_HOOKS] = {
+    0xFF082DF0, 0x3AD3D0A1, 0x169A1D58, 0x39401BEA,     // sceTouchPeek, 2, sceTouchRead, 2
+};
+static tai_hook_ref_t ctrl_refs[CTRL_HOOKS], touch_refs[TOUCH_HOOKS];
+static SceUID ctrl_ids[CTRL_HOOKS], touch_ids[TOUCH_HOOKS];
+
+#define CTRL_HOOK(n)                                                        \
+    static int ctrl_hook_##n(int port, SceCtrlData *data, int count) {      \
+        int got = TAI_CONTINUE(int, ctrl_refs[n], port, data, count);       \
+        if (got > 0 && menu_blocks())                                       \
+            hide_buttons(data, got);                                        \
+        return got;                                                         \
+    }
+#define TOUCH_HOOK(n)                                                       \
+    static int touch_hook_##n(SceUInt32 port, SceTouchData *data, SceUInt32 count) { \
+        int got = TAI_CONTINUE(int, touch_refs[n], port, data, count);      \
+        if (got > 0 && menu_blocks())                                       \
+            hide_touches(data, got);                                        \
+        return got;                                                         \
+    }
+CTRL_HOOK(0) CTRL_HOOK(1) CTRL_HOOK(2) CTRL_HOOK(3) CTRL_HOOK(4) CTRL_HOOK(5) CTRL_HOOK(6) CTRL_HOOK(7)
+TOUCH_HOOK(0) TOUCH_HOOK(1) TOUCH_HOOK(2) TOUCH_HOOK(3)
+
+static void hook_input(void) {
+    const void *ctrl[CTRL_HOOKS] = { ctrl_hook_0, ctrl_hook_1, ctrl_hook_2, ctrl_hook_3,
+                                     ctrl_hook_4, ctrl_hook_5, ctrl_hook_6, ctrl_hook_7 };
+    const void *touch[TOUCH_HOOKS] = { touch_hook_0, touch_hook_1, touch_hook_2, touch_hook_3 };
+    for (int i = 0; i < CTRL_HOOKS; i++)
+        ctrl_ids[i] = taiHookFunctionExportForKernel(KERNEL_PID, &ctrl_refs[i], "SceCtrl",
+                                                     TAI_ANY_LIBRARY, ctrl_nids[i], ctrl[i]);
+    for (int i = 0; i < TOUCH_HOOKS; i++)
+        touch_ids[i] = taiHookFunctionExportForKernel(KERNEL_PID, &touch_refs[i], "SceTouch",
+                                                      TAI_ANY_LIBRARY, touch_nids[i], touch[i]);
+}
+
+static void unhook_input(void) {
+    for (int i = 0; i < CTRL_HOOKS; i++)
+        if (ctrl_ids[i] >= 0)
+            taiHookReleaseForKernel(ctrl_ids[i], ctrl_refs[i]);
+    for (int i = 0; i < TOUCH_HOOKS; i++)
+        if (touch_ids[i] >= 0)
+            taiHookReleaseForKernel(touch_ids[i], touch_refs[i]);
+}
+
+int valCoverMenu(void) {
+    uint32_t state;
+    ENTER_SYSCALL(state);
+    if (hook >= 0 && shell_pid) {
+        covering = 0;
+        menu_row = 0;
+        menu_result = VALCOVER_MENU_WAITING;
+        menu_since = (uint32_t)ksceKernelGetSystemTimeWide();
+        menu_open = 1;
+    }
+    EXIT_SYSCALL(state);
+    return 0;
+}
+
+int valCoverMenuResult(void) {
+    uint32_t state;
+    ENTER_SYSCALL(state);
+    int result = menu_result;
+    EXIT_SYSCALL(state);
+    return result;
 }
 
 // Whether PS has been pressed twice since this was last asked.
@@ -164,8 +316,6 @@ static const SceProcEventHandler handler = {
 };
 
 // SceShell calls this once, so we know whose screen to paint.
-#include "valcover.h"
-
 int valCoverSetShell(void) {
     uint32_t state;
     ENTER_SYSCALL(state);
@@ -237,6 +387,7 @@ int module_start(SceSize argc, const void *args) {
                                           set_framebuf_hook);
     if (hook >= 0) {
         proc_events = ksceKernelRegisterProcEventHandler("valcover", &handler, 0);
+        hook_input();
         ps_thread = ksceKernelCreateThread("valcover_ps", ps_watch_thread, 0x40, 0x1000, 0, 0, NULL);
         if (ps_thread >= 0)
             ksceKernelStartThread(ps_thread, 0, NULL);
@@ -246,11 +397,14 @@ int module_start(SceSize argc, const void *args) {
 
 int module_stop(SceSize argc, const void *args) {
     covering = 0;
+    menu_open = 0;
     stopping = 1;
     if (ps_thread >= 0) {
         ksceKernelWaitThreadEnd(ps_thread, NULL, NULL);
         ksceKernelDeleteThread(ps_thread);
     }
+    if (hook >= 0)
+        unhook_input();
     if (proc_events >= 0)
         ksceKernelUnregisterProcEventHandler(proc_events);
     if (hook >= 0)

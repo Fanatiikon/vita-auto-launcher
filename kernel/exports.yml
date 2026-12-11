@@ -17,3 +17,5 @@ ValCover:
         - valCoverBoot
         - valCoverPsTwice
         - valCoverResume
+        - valCoverMenu
+        - valCoverMenuResult
