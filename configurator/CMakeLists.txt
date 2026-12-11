@@ -31,7 +31,7 @@ target_link_libraries(VALConfigurator
 vita_create_self(eboot.bin VALConfigurator UNSAFE)
 
 vita_create_vpk(VALConfigurator.vpk VALC00001 eboot.bin
-  VERSION "01.40"
+  VERSION "01.50"
   NAME "Vita Auto Launcher"
   FILE ${CMAKE_BINARY_DIR}/plugin/VitaAutoLauncher.suprx           plugins/VitaAutoLauncher.suprx
   FILE ${CMAKE_BINARY_DIR}/kernel/ValCover.skprx                   plugins/ValCover.skprx

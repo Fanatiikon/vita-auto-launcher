@@ -65,6 +65,10 @@ Your plugin settings are backed up first (`config.txt.val-backup`), and only Vit
 
 **Press PS twice** to bring your launcher up from anywhere; a game that is open stays paused behind it. (Needs `ValCover.skprx`.)
 
+**The pause menu.** In a big game that closes your launcher to get enough memory, PS twice shows a menu over LiveArea instead: Resume, Close, or switch to a recent game (it asks before closing). Use touch, or X and O. A launcher can supply its own picture for it (see `valmenu.h`), and the loading artwork shown while a game starts.
+
+**PSP games** (Adrenaline) are covered too, including the first start after a restart.
+
 **Boot straight into a game.** Set the game as the configured app. The Vita boots into it, and closing it returns you to LiveArea.
 
 ### Configurator
