@@ -27,6 +27,7 @@
 #define RESUME_HOLD_MS 1200      // how long LiveArea takes to get out of the way
 #define PS_TAP_US      400000    // a press of PS shorter than this is a tap
 #define PS_GAP_US      300000    // and a second one this soon makes it a double press
+#define PS_TWICE_US    400000    // where two are needed, how soon the second must follow
 #define PS_COVER_MS    1500      // black after a press, until the launcher or menu takes over
 #define PS_HOLD_US     900000
 #define WAKE_QUIET_US  1500000   // presses right after waking up are only to wake up
@@ -51,7 +52,8 @@ static volatile int with_logo = 0;          // only while the Vita is starting
 static volatile int logo_layer = -1;        // where the logo was last painted
 static SceUID ps_thread = -1;
 static volatile int stopping = 0;
-static volatile int ps_asked = 0;           // PS was pressed once, and nobody has asked yet
+static volatile int ps_asked = 0;           // PS asked for the launcher, and nobody has been told
+static volatile int ps_once = 0;            // whether one press does that, rather than two
 static volatile int ps_is_down = 0;
 static volatile uint32_t app_took_ps;       // when an app last said the button is its own
 static volatile int menu_open = 0;          // the Resume / Close menu is on screen
@@ -283,10 +285,12 @@ static void load_shot(const char *game) {
     ksceIoClose(fd);
 }
 
-// Pressing PS once means you want the launcher. Pressing it twice means you want
-// LiveArea, as does pressing it while the screen is covered.
+// Pressing PS twice means you want the launcher. For a launcher that can stay open
+// beside a game it is once instead, and twice means you want LiveArea, as does pressing
+// it while the screen is covered. (Opening any other launcher may close the game, which
+// one stray press mustn't do.)
 static int ps_watch_thread(SceSize args, void *argp) {
-    int was_down = 0, tapped = 0, chosen = 0, spoiled = 0;
+    int was_down = 0, tapped = 0, chosen = 0, spoiled = 0, second = 0;
     uint32_t down_at = 0, tapped_at = 0, old_buttons = 0, closed_at = 0, quiet_until = 0;
     uint32_t last = (uint32_t)ksceKernelGetSystemTimeWide();
     while (!stopping) {
@@ -317,24 +321,34 @@ static int ps_watch_thread(SceSize args, void *argp) {
         last = now;
         if (down && !was_down) {
             down_at = now;
-            // a press that lifts the cover or the menu, or the second of two
-            spoiled = covering || menu_open || tapped || (int32_t)(quiet_until - now) > 0 ||
-                      now - app_took_ps < 200000;
+            second = !ps_once && tapped && now - tapped_at < PS_TWICE_US;
+            // A press that closes the menu doesn't count. Where one press is enough,
+            // neither does one that lifts the cover, or the second of two. Where it takes
+            // two, one over the cover still counts: it can outlast what it was hiding.
+            spoiled = menu_open || (ps_once && (covering || tapped)) ||
+                      (int32_t)(quiet_until - now) > 0 || now - app_took_ps < 200000;
             tapped = 0;
         }
         if (down && (pad.buttons & OTHER_BUTTONS))
             spoiled = 1;
         if (!down && was_down && !spoiled && now - down_at < PS_TAP_US) {      // not held
-            tapped = 1;
-            tapped_at = now;
-            // The system is on its way to LiveArea already: hide that while we wait to
-            // see whether a second press follows, which lifts this again. The game may
-            // draw a few more times as it leaves, so that mustn't end it.
-            gone_pid = 0;
-            cover(shell_pid, PS_COVER_MS, 0);
-            hold_until += PS_HOLD_US;
+            if (second) {
+                ps_asked = 1;
+            } else {
+                tapped = 1;
+                tapped_at = now;
+                if (ps_once) {
+                    // The system is on its way to LiveArea already: hide that while we
+                    // wait to see whether a second press follows, which lifts this again.
+                    // The game may draw a few more times as it leaves, so that mustn't
+                    // end it.
+                    gone_pid = 0;
+                    cover(shell_pid, PS_COVER_MS, 0);
+                    hold_until += PS_HOLD_US;
+                }
+            }
         }
-        if (tapped && !down && now - tapped_at >= PS_GAP_US) {      // no second one came
+        if (ps_once && tapped && !down && now - tapped_at >= PS_GAP_US) {   // no second one came
             tapped = 0;
             ps_asked = 1;
         }
@@ -450,6 +464,53 @@ static SceUID ctrl_ids[CTRL_HOOKS], touch_ids[TOUCH_HOOKS];
 CTRL_HOOK(0) CTRL_HOOK(1) CTRL_HOOK(2) CTRL_HOOK(3) CTRL_HOOK(4) CTRL_HOOK(5) CTRL_HOOK(6) CTRL_HOOK(7)
 TOUCH_HOOK(0) TOUCH_HOOK(1) TOUCH_HOOK(2) TOUCH_HOOK(3)
 
+// ---- cover when the launcher starts something ----
+// For a launcher that doesn't ask for the cover itself: we see it ask the system to start
+// an app, and black out LiveArea then.
+
+#define LAUNCH_HOOKS 2
+
+static const uint32_t launch_nids[LAUNCH_HOOKS] = {
+    0x37CE3984, 0x4B45EAC0,         // _sceAppMgrLaunchAppByUri, 2
+};
+static tai_hook_ref_t launch_refs[LAUNCH_HOOKS];
+static SceUID launch_ids[LAUNCH_HOOKS] = { -1, -1 };
+static volatile SceUID launcher, launcher_kernel;   // its process, both ways of saying it
+
+// Covers if it is the launcher asking, and it hasn't done so already. 1 if we did.
+static int launcher_starting(void) {
+    SceUID by = ksceKernelGetProcessId();
+    if (!launcher || (by != launcher && by != launcher_kernel) || covering || menu_open)
+        return 0;
+    gone_pid = 0;
+    cover(by, MAX_MS, 0);
+    return 1;
+}
+
+// These run on the caller's system call, so they do no more than set the cover.
+#define LAUNCH_HOOK(n)                                                              \
+    static int launch_hook_##n(int a, int b, int c, int d, int e, int f) {          \
+        int ours = launcher_starting();                                             \
+        int result = TAI_CONTINUE(int, launch_refs[n], a, b, c, d, e, f);           \
+        if (ours && result < 0)                                                     \
+            covering = 0;           /* nothing is coming */                         \
+        return result;                                                              \
+    }
+LAUNCH_HOOK(0) LAUNCH_HOOK(1)
+
+static void hook_launches(void) {
+    const void *to[LAUNCH_HOOKS] = { launch_hook_0, launch_hook_1 };
+    for (int i = 0; i < LAUNCH_HOOKS; i++)
+        launch_ids[i] = taiHookFunctionExportForKernel(KERNEL_PID, &launch_refs[i], "SceAppMgr",
+                                                       TAI_ANY_LIBRARY, launch_nids[i], to[i]);
+}
+
+static void unhook_launches(void) {
+    for (int i = 0; i < LAUNCH_HOOKS; i++)
+        if (launch_ids[i] >= 0)
+            taiHookReleaseForKernel(launch_ids[i], launch_refs[i]);
+}
+
 static void hook_input(void) {
     const void *ctrl[CTRL_HOOKS] = { ctrl_hook_0, ctrl_hook_1, ctrl_hook_2, ctrl_hook_3,
                                      ctrl_hook_4, ctrl_hook_5, ctrl_hook_6, ctrl_hook_7 };
@@ -505,6 +566,14 @@ int valCoverPsHeld(void) {
 
 // Whether PS has been pressed (once) since this was last asked. The name is from when
 // it took two presses; launchers built then still link to it.
+int valCoverPsOnce(int once) {
+    uint32_t state;
+    ENTER_SYSCALL(state);
+    ps_once = once != 0;
+    EXIT_SYSCALL(state);
+    return 0;
+}
+
 int valCoverPsTwice(void) {
     uint32_t state;
     ENTER_SYSCALL(state);
@@ -584,6 +653,17 @@ int valCoverHide(void) {
     return 0;
 }
 
+// Cover when this app starts another one. 0 for none.
+int valCoverLauncher(SceUID pid) {
+    uint32_t state;
+    ENTER_SYSCALL(state);
+    SceUID converted = pid > 0 ? kscePUIDtoGUID(ksceKernelGetProcessId(), pid) : 0;
+    launcher_kernel = converted > 0 ? converted : 0;
+    launcher = pid > 0 ? pid : 0;
+    EXIT_SYSCALL(state);
+    return 0;
+}
+
 // Cover as soon as this app ends. 0 stops watching.
 int valCoverWatch(SceUID pid) {
     uint32_t state;
@@ -609,6 +689,7 @@ int module_start(SceSize argc, const void *args) {
     if (hook >= 0) {
         proc_events = ksceKernelRegisterProcEventHandler("valcover", &handler, 0);
         hook_input();
+        hook_launches();
         ps_thread = ksceKernelCreateThread("valcover_ps", ps_watch_thread, 0x40, 0x4000, 0, 0, NULL);
         if (ps_thread >= 0)
             ksceKernelStartThread(ps_thread, 0, NULL);
@@ -624,8 +705,10 @@ int module_stop(SceSize argc, const void *args) {
         ksceKernelWaitThreadEnd(ps_thread, NULL, NULL);
         ksceKernelDeleteThread(ps_thread);
     }
-    if (hook >= 0)
+    if (hook >= 0) {
         unhook_input();
+        unhook_launches();
+    }
     drop_shot();
     if (proc_events >= 0)
         ksceKernelUnregisterProcEventHandler(proc_events);

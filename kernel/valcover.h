@@ -2,10 +2,12 @@
 
 // valCoverSetShell and valCoverShow return this. Older plugins return 0, and don't have
 // valCoverResume or valCoverPsTwice: calling those there crashes.
-#define VALCOVER_VERSION 4
+#define VALCOVER_VERSION 6
 #define VALCOVER_HAS_PS_TWICE 2     // from this version on
 #define VALCOVER_HAS_MENU     3
 #define VALCOVER_HAS_PS_HELD  4
+#define VALCOVER_HAS_PS_ONCE  5
+#define VALCOVER_HAS_LAUNCHER 6
 
 // what valCoverMenuResult returns
 enum { VALCOVER_MENU_WAITING, VALCOVER_MENU_RESUME, VALCOVER_MENU_CLOSE, VALCOVER_MENU_GONE,
@@ -20,8 +22,11 @@ int valCoverHide(void);
 int valCoverResume(void);
 // Like valCoverShow, with the PS5ita logo in the middle.
 int valCoverBoot(unsigned int ms);
-// 1 if the PS button has been pressed once (not twice, not held) since the last call.
+// 1 if the PS button has asked for the launcher since the last call: pressed twice, or
+// once (not twice, not held) after valCoverPsOnce(1).
 int valCoverPsTwice(void);
+// Whether one press of PS is enough. Only for a launcher that stays open beside a game.
+int valCoverPsOnce(int once);
 // Shows the pause menu over LiveArea, which gets no buttons or touches meanwhile. game is
 // the title ID of the paused game, to find a picture made for it (see valmenu.h).
 int valCoverMenu(const char *game);
@@ -31,5 +36,8 @@ int valCoverMenuResult(void);
 // lock the button with sceShellUtilLock). Returns whether it is held down. While this is
 // being called, every few hundredths of a second, presses are the caller's own.
 int valCoverPsHeld(void);
+// Cover whenever the app with this process ID starts another, without it having to ask.
+// 0 for none.
+int valCoverLauncher(int pid);
 // Cover as soon as the app with this process ID ends. 0 stops watching.
 int valCoverWatch(int pid);

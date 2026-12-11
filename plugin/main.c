@@ -40,7 +40,8 @@ static int cover_version;       // 0: none, or an older one
 #define MAX_RUNNING    8
 
 #define POLL_US          100000  // how often the foreground app is checked (100 ms)
-#define EXIT_WAIT_POLLS  4       // checks on an empty LiveArea before redirecting (400 ms)
+#define EXIT_WAIT_POLLS  18      // checks on an empty LiveArea before redirecting (1.8 s):
+                                 // closing a game to open another leaves it empty for 1 s
 #define LAUNCHED_POLLS   300     // how long to wait for an announced app to appear (30 s)
 #define JUST_STARTED_US  10000000 // an app this new is given longer to come back (10 s)
 #define RESTART_POLLS    40      // checks on an empty LiveArea for such an app (4 s)
@@ -296,13 +297,15 @@ static void cover_stop(void) {
     valCoverHide();
 }
 
+#define OTHER_COVER_MS 5000     // the longest the kernel plugin allows
+
 // While the Vita starts, PS5ita gets its logo; any other launcher gets plain black.
 static void cover_boot(unsigned int ms) {
     char titleid[10] = {0};
     if (read_config(titleid) && strcmp(titleid, "PS5ITA001") == 0)
         valCoverBoot(ms);
-    else
-        valCoverShow(ms);
+    else    // others can take longer to open (it lifts as soon as they draw)
+        valCoverShow(ms == COVER_MAX_MS ? OTHER_COVER_MS : ms);
 }
 
 static void cover_start(void) {
@@ -311,7 +314,9 @@ static void cover_start(void) {
         cover_stop();
         return;
     }
-    cover_boot(COVER_MAX_MS);       // with the logo, if the launcher is PS5ita
+    // Plain black, even for PS5ita: another app may be coming instead (a game closed to
+    // make way for it), and the logo would stay on top of that one.
+    valCoverShow(COVER_MAX_MS);
 }
 
 // Asks the kernel to cover the screen the instant this game ends, without waiting
@@ -458,17 +463,32 @@ static int launcher_closed(const char *titleid) {
     return alive == 0;
 }
 
+// Has the screen covered when the launcher starts a game, if it doesn't do that itself.
+// PS5ita does, and knows when not to.
+static void cover_launches(void) {
+    if (cover_version < VALCOVER_HAS_LAUNCHER)
+        return;
+    char titleid[10] = {0};
+    int wanted = launcher_pid > 0 && read_config(titleid) &&
+                 strcmp(titleid, "PS5ITA001") != 0 && cover_wanted() &&
+                 !session_disabled && !disabled_flag_exists();
+    valCoverLauncher(wanted ? launcher_pid : 0);
+}
+
 static void ps_twice(void) {
     if (cover_version < VALCOVER_HAS_PS_TWICE || valCoverPsTwice() != 1 || session_disabled || disabled_flag_exists())
         return;
     char titleid[10];
     if (!read_config(titleid))
         return;
-    // A game so big that it closed the launcher: there is no room to open it again
-    // beside the game, so ask what to do. (If you closed the launcher yourself and the
-    // game is an ordinary one, it is simply opened.)
+    // Opening the launcher may close the game, so ask what to do. PS5ita stays open
+    // beside a game, so for it that is only needed when the game is so big that it closed
+    // PS5ita. (If you closed it yourself and the game is an ordinary one, it is simply
+    // opened.)
     if (cover_version >= VALCOVER_HAS_MENU && fg_game[0] && strcmp(fg_game, titleid) != 0 &&
-        is_fg_game_alive() == 1 && needs_all_memory(fg_game) && launcher_closed(titleid)) {
+        is_fg_game_alive() == 1 &&
+        (strcmp(titleid, "PS5ITA001") != 0 ||
+         (needs_all_memory(fg_game) && launcher_closed(titleid)))) {
         valCoverMenu(fg_game);
         menu_waiting = 1;
         return;
@@ -666,6 +686,7 @@ static int launcher_thread(SceSize args, void *argp) {
         sceKernelDelayThread(POLL_US);
 
         if (state != STATE_INIT) {
+            cover_launches();
             ps_twice();
             menu_answer();
         }
@@ -849,6 +870,8 @@ static int launcher_thread(SceSize args, void *argp) {
                         cover_start();      // hide LiveArea from here on
                     if (livearea_stable >= exit_wait_polls()) {
                         livearea_stable = 0;
+                        if (cover_wanted())     // nothing else came: it is the launcher's turn
+                            cover_boot(COVER_MAX_MS);
                         int redirect_result = maybe_redirect();
                         if (redirect_result != 1)
                             cover_stop();   // nothing is coming: show LiveArea

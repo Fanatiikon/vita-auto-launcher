@@ -20,3 +20,5 @@ ValCover:
         - valCoverMenu
         - valCoverMenuResult
         - valCoverPsHeld
+        - valCoverPsOnce
+        - valCoverLauncher
