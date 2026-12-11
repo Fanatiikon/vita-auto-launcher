@@ -6,7 +6,7 @@ A taiHEN plugin for PS Vita that opens your own launcher instead of LiveArea, on
 
 Recorded on a real PS Vita. [Watch the full video](https://github.com/Fanatiikon/PS5ita/releases/download/v2.0.0/PS5ita-showcase.mp4). The artwork shown is not included.
 
-Comes with a companion configurator app (VPK) for selecting the launcher from within the Vita.
+Comes with a companion app (VPK) that installs, updates and removes it, and picks your launcher, all on the Vita.
 
 **Looking for a launcher?** [PS5ita](https://github.com/Fanatiikon/PS5ita) is a lightweight PS5-style launcher that supports all of these features, and a working example if you want to add them to your own.
 
@@ -22,8 +22,8 @@ Comes with a companion configurator app (VPK) for selecting the launcher from wi
 
 | File | Required? | What it does |
 |------|-----------|--------------|
-| `VitaAutoLauncher.suprx` | Yes | The plugin. Opens your launcher on boot and after games. |
-| `VALConfigurator.vpk` | Recommended | An app for choosing which launcher to open. |
+| `VALConfigurator.vpk` | **Start here** | The app. Installs, updates and removes the plugins, and chooses your launcher. It has both plugins inside. |
+| `VitaAutoLauncher.suprx` | Only for installing by hand | The plugin. Opens your launcher on boot and after games. |
 | `ValCover.skprx` | Optional | Kernel plugin that hides LiveArea behind a black screen. |
 
 When updating, replace `VitaAutoLauncher.suprx` and `ValCover.skprx` together.
@@ -31,6 +31,18 @@ When updating, replace `VitaAutoLauncher.suprx` and `ValCover.skprx` together.
 Download them from the [releases page](https://github.com/Fanatiikon/vita-auto-launcher/releases).
 
 ## Installation
+
+**With PS5ita:** go to **Settings → Vita Auto Launcher → Install**, then restart. That's all.
+
+**With any other launcher:**
+
+1. Install `VALConfigurator.vpk` with VitaShell and open it.
+2. Choose **Install**, then restart when it asks.
+3. Open the app again and pick your launcher.
+
+Your plugin settings are backed up first (`config.txt.val-backup`), and only Vita Auto Launcher's own lines are changed. To update or uninstall, open the app and press **Square**.
+
+### By hand
 
 1. Copy `VitaAutoLauncher.suprx` to `ur0:/tai/`. If you want the black cover, copy `ValCover.skprx` there too.
 2. Edit `ur0:/tai/config.txt`:
@@ -51,6 +63,8 @@ Download them from the [releases page](https://github.com/Fanatiikon/vita-auto-l
 
 **Boot into a launcher (e.g. RetroFlow).** On boot the plugin opens your launcher instead of LiveArea. When you start a game from it and later close that game, you are taken back to the launcher. Closing the launcher itself leaves you on LiveArea, as that is treated as intentional.
 
+**Press PS twice** to bring your launcher up from anywhere; a game that is open stays paused behind it. (Needs `ValCover.skprx`.)
+
 **Boot straight into a game.** Set the game as the configured app. The Vita boots into it, and closing it returns you to LiveArea.
 
 ### Configurator
@@ -60,6 +74,7 @@ Download them from the [releases page](https://github.com/Fanatiikon/vita-auto-l
 | Up / Down | Browse installed apps |
 | O | Select as launcher |
 | Triangle | Toggle plugin enabled/disabled (persists across reboots) |
+| Square | Install, update or uninstall the plugins |
 | X | Exit |
 
 ### Bypasses
@@ -98,6 +113,8 @@ Any app works as a launcher without changes. The following are optional extras t
 | `boot/<TITLEID>` | Plugin | "The Vita has just booted", for the configured launcher |
 | `launched` | Your launcher | "I am about to start this app" |
 | `return` | Your launcher | "Reopen me after the system app I am about to open" |
+| `played.txt` | Plugin | Time spent in apps, as lines of `TITLEID seconds`. Read it and delete it |
+| `timing` | Plugin | Created when it reads `launched`: it is counting play time, so you don't have to |
 
 ### Launchers that stay open
 
@@ -116,6 +133,17 @@ Call `valCoverShow` just before launching. The screen stays black until the new 
 3. Build your app as unsafe homebrew (`vita_create_self(eboot.bin YourApp UNSAFE)`).
 
 Both plugins need to be installed for the cover to appear.
+
+**Check that `ValCover.skprx` is loaded before calling it:** calling a plugin that isn't there crashes your app.
+
+```c
+#include <psp2/vshbridge.h>         // link SceVshBridge_stub
+
+int found[2] = { 0, 0 };
+int have_cover = _vshKernelSearchModuleByName("ValCover", found) >= 0;
+```
+
+`valCoverShow` returns the plugin's version (`VALCOVER_VERSION` in `valcover.h`). Only call `valCoverResume` or `valCoverPsTwice` if it is at least that: older versions don't have them.
 
 ```c
 #include <stdio.h>
@@ -140,7 +168,7 @@ void launch_app(const char *titleid) {
     // Cover LiveArea until the app draws, unless the user turned that off.
     SceIoStat st;
     if (sceIoGetstat(VAL_DIR "/nocover", &st) < 0)
-        valCoverShow(5000);         // milliseconds, 5000 at most
+        valCoverShow(5000);         // milliseconds, 5000 at most (only if have_cover)
 
     // Launch, then exit so the Vita doesn't ask to close the launcher first.
     char uri[32];
@@ -152,7 +180,7 @@ void launch_app(const char *titleid) {
     }
 
     // The launch failed: undo.
-    valCoverHide();
+    valCoverHide();                 // only if have_cover
     sceIoRemove(VAL_DIR "/launched");
 }
 ```
