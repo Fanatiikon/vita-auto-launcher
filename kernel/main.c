@@ -24,7 +24,7 @@
 #define MAX_MS         5000
 #define BOOT_MAX_MS    9000      // starting up takes longer
 #define AFTER_EXIT_MS  3000
-#define RESUME_HOLD_MS 1200      // how long LiveArea takes to get out of the way
+#define RESUME_HOLD_MS 500       // how long LiveArea takes to get out of the way
 #define PS_TAP_US      400000    // a press of PS shorter than this is a tap
 #define PS_GAP_US      300000    // and a second one this soon makes it a double press
 #define PS_TWICE_US    400000    // where two are needed, how soon the second must follow
@@ -69,15 +69,25 @@ static char wanted_game[12];                // the menu has been asked for, for 
 static volatile int menu_wanted = 0;
 static volatile int picture_wanted = 0;     // look for a picture to show instead of black
 static volatile int with_picture = 0;       // and this one has been loaded
-// It is kept at half size, two bytes a dot, in memory that is ours from the start: taking
-// memory while an app is being launched left some without enough to start (C1-2569-2).
-#define SMALL_W (VALMENU_W / 2)
-#define SMALL_H (VALMENU_H / 2)
-static uint16_t small_picture[SMALL_W * SMALL_H];
-static uint32_t two_rows[VALMENU_W * 2];    // of the file, on their way in
+static uint32_t two_rows[VALMENU_W * 2];    // of a picture's file, on their way in
 static uint32_t wide_row[VALMENU_W];        // a row on its way to the screen
+
+// The loading picture is held compressed, as graphics chips do it: each square of 4x4
+// dots keeps two colours, and for every dot which mix of the two it is. That is the full
+// size picture in a sixth of the memory, and memory that is ours from the start: taking
+// some while an app is being launched left apps without enough to start (C1-2569-2).
+// The two colours are kept exactly: with fewer shades, dark skies turn to blotches.
+typedef struct {
+    unsigned char from[3], to[3];   // red, green, blue
+    unsigned char picks[4];         // a row each, two bits a dot: 0 is `from`, 3 is `to`
+} Square;
+static Square packed[(VALMENU_W / 4) * (VALMENU_H / 4)];
+static uint32_t four_rows[VALMENU_W * 4];   // on their way in or out of it
 static SceUID shot_block = -1;
+static uint16_t *volatile shot16 = NULL;    // the same, two bytes a dot, if that is all there was room for
 static uint32_t *volatile shot_pixels = NULL;
+
+static volatile int resuming = 0;           // the cover is over a game on its way back
 
 static void cover(SceUID by, unsigned int ms, int logo) {
     if (!shell_pid)
@@ -88,6 +98,7 @@ static void cover(SceUID by, unsigned int ms, int logo) {
         ms = MAX_MS;
     with_logo = logo;
     with_picture = 0;
+    resuming = 0;
     asked_by = by;
     hold_until = (uint32_t)ksceKernelGetSystemTimeWide();
     until = hold_until + ms * 1000;
@@ -121,13 +132,60 @@ static void white(uint32_t *row, int x, int w) {
 }
 
 // The launcher's picture, with a frame round what is selected.
+static void paint_16(const SceDisplayFrameBuf *p, const uint16_t *pixels) {
+    for (int y = 0; y < VALMENU_H; y++) {
+        const uint16_t *from = pixels + y * VALMENU_W;
+        for (int x = 0; x < VALMENU_W; x++) {
+            uint32_t v = from[x], r = v & 31, g = (v >> 5) & 63, b = v >> 11;
+            wide_row[x] = 0xFF000000 | (b << 3 | b >> 2) << 16 | (g << 2 | g >> 4) << 8 | (r << 3 | r >> 2);
+        }
+        if (ksceKernelCopyToUser((uint32_t *)p->base + y * p->pitch, wide_row, sizeof(wide_row)) < 0)
+            break;
+    }
+}
+
+static inline uint32_t colour(const unsigned char *c) {
+    return 0xFF000000 | (uint32_t)c[2] << 16 | (uint32_t)c[1] << 8 | c[0];
+}
+
+// A third of the way from one colour to another.
+static inline uint32_t third(uint32_t a, uint32_t b) {
+    uint32_t r = (2 * (a & 0xFF) + (b & 0xFF) + 1) / 3;
+    uint32_t g = (2 * ((a >> 8) & 0xFF) + ((b >> 8) & 0xFF) + 1) / 3;
+    uint32_t bl = (2 * ((a >> 16) & 0xFF) + ((b >> 16) & 0xFF) + 1) / 3;
+    return 0xFF000000 | bl << 16 | g << 8 | r;
+}
+
+static void paint_packed(const SceDisplayFrameBuf *p) {
+    const Square *square = packed;
+    for (int y = 0; y < VALMENU_H; y += 4) {
+        for (int left = 0; left < VALMENU_W; left += 4, square++) {
+            uint32_t mix[4];
+            mix[0] = colour(square->from);
+            mix[3] = colour(square->to);
+            mix[1] = third(mix[0], mix[3]);
+            mix[2] = third(mix[3], mix[0]);
+            for (int i = 0; i < 16; i++)
+                four_rows[(i / 4) * VALMENU_W + left + (i & 3)] =
+                    mix[(square->picks[i / 4] >> (2 * (i & 3))) & 3];
+        }
+        for (int row = 0; row < 4; row++)
+            if (ksceKernelCopyToUser((uint32_t *)p->base + (y + row) * p->pitch,
+                                     four_rows + row * VALMENU_W, VALMENU_W * 4) < 0)
+                return;
+    }
+}
+
 static void paint_shot(const SceDisplayFrameBuf *p, const uint32_t *pixels) {
     ValMenuBox b = shot.box[menu_row];          // checked when it was loaded
     int left = b.x - FRAME - 2, right = b.x + b.w + 2;
     int top = b.y - FRAME - 2, bottom = b.y + b.h + 2;
+    const uint16_t *fewer = shot16;
+    if (!pixels && fewer)
+        paint_16(p, fewer);
     for (int y = 0; y < VALMENU_H; y++) {
         uint32_t *row = (uint32_t *)p->base + y * p->pitch;
-        if (ksceKernelCopyToUser(row, pixels + y * VALMENU_W, VALMENU_W * 4) < 0)
+        if (pixels && ksceKernelCopyToUser(row, pixels + y * VALMENU_W, VALMENU_W * 4) < 0)
             break;
         if (y >= top && y < bottom + FRAME) {
             if (y < top + FRAME || y >= bottom) {
@@ -143,7 +201,7 @@ static void paint_shot(const SceDisplayFrameBuf *p, const uint32_t *pixels) {
 // The plain menu, or the "are you sure?", in the middle of a black screen.
 static void paint_menu(const SceDisplayFrameBuf *p) {
     const uint32_t *pixels = shot_pixels;
-    if (!menu_asking && pixels && p->width == VALMENU_W && p->height == VALMENU_H) {
+    if (!menu_asking && (pixels || shot16) && p->width == VALMENU_W && p->height == VALMENU_H) {
         paint_shot(p, pixels);
         return;
     }
@@ -163,20 +221,6 @@ static void paint_menu(const SceDisplayFrameBuf *p) {
     }
 }
 
-static void paint_picture(const SceDisplayFrameBuf *p) {
-    for (int y = 0; y < SMALL_H; y++) {
-        const uint16_t *from = small_picture + y * SMALL_W;
-        for (int x = 0; x < SMALL_W; x++) {
-            uint32_t v = from[x], r = v & 31, g = (v >> 5) & 63, b = v >> 11;
-            wide_row[2 * x] = wide_row[2 * x + 1] =
-                0xFF000000 | (b << 3 | b >> 2) << 16 | (g << 2 | g >> 4) << 8 | (r << 3 | r >> 2);
-        }
-        uint32_t *to = (uint32_t *)p->base + 2 * y * p->pitch;
-        if (ksceKernelCopyToUser(to, wide_row, sizeof(wide_row)) < 0 ||
-            ksceKernelCopyToUser(to + p->pitch, wide_row, sizeof(wide_row)) < 0)
-            break;
-    }
-}
 
 static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, int sync) {
     // While the launcher starts, the screen is blanked for a couple of seconds. Leaving
@@ -199,7 +243,7 @@ static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, i
             covering = 0;
         } else if (pid == shell_pid) {
             if (with_picture && p->width == VALMENU_W && p->height == VALMENU_H)
-                paint_picture(p);
+                paint_packed(p);
             else
                 paint(p);
             if (with_logo)
@@ -220,20 +264,122 @@ static int set_framebuf_hook(int head, int index, const SceDisplayFrameBuf *p, i
 
 static void drop_shot(void) {
     shot_pixels = NULL;
+    shot16 = NULL;
     if (shot_block >= 0)
         ksceKernelFreeMemBlock(shot_block);
     shot_block = -1;
 }
 
-// Memory for one screenful.
-static void *picture_memory(void) {
-    if (shot_block < 0)
-        shot_block = ksceKernelAllocMemBlock("valmenu", SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_RW,
-                                             (VALMENU_W * VALMENU_H * 4 + 0xFFF) & ~0xFFF, NULL);
+// Memory for a picture.
+static void *picture_memory(int bytes) {
+    drop_shot();
+    shot_block = ksceKernelAllocMemBlock("valmenu", SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_RW,
+                                         (bytes + 0xFFF) & ~0xFFF, NULL);
     void *base = NULL;
     if (shot_block < 0 || ksceKernelGetMemBlockBase(shot_block, &base) < 0)
         return NULL;
     return base;
+}
+
+// Reads a screenful into two bytes a dot. The pattern added before cutting the colours
+// down keeps smooth shades from turning into stripes. 1 if it was all there.
+static int read_16(SceUID fd, uint16_t *to) {
+    static const unsigned char pattern[4][4] = {
+        { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    for (int y = 0; y < VALMENU_H; y += 2) {
+        if (ksceIoRead(fd, two_rows, sizeof(two_rows)) != sizeof(two_rows))
+            return 0;
+        for (int i = 0; i < 2 * VALMENU_W; i++) {
+            int x = i % VALMENU_W, row = y + i / VALMENU_W;
+            uint32_t v = two_rows[i], add = pattern[row & 3][x & 3];
+            uint32_t r = (v & 0xFF) + add / 2, g = ((v >> 8) & 0xFF) + add / 4,
+                     b = ((v >> 16) & 0xFF) + add / 2;
+            r = r > 255 ? 255 : r;
+            g = g > 255 ? 255 : g;
+            b = b > 255 ? 255 : b;
+            to[row * VALMENU_W + x] = r >> 3 | (g >> 2) << 5 | (b >> 3) << 11;
+        }
+    }
+    return 1;
+}
+
+// Which of the 16 dots is least like this one.
+static int farthest(int dot[16][3], const int *from) {
+    int best = 0, far = -1;
+    for (int i = 0; i < 16; i++) {
+        int r = dot[i][0] - from[0], g = dot[i][1] - from[1], b = dot[i][2] - from[2];
+        if (r * r + g * g + b * b > far) {
+            far = r * r + g * g + b * b;
+            best = i;
+        }
+    }
+    return best;
+}
+
+// For each dot, the nearest of the four mixes of `a` and `b` (0 to 3).
+static void choose(int dot[16][3], const int *a, const int *b, int *pick) {
+    int dr = b[0] - a[0], dg = b[1] - a[1], db = b[2] - a[2];
+    int length = dr * dr + dg * dg + db * db;
+    for (int i = 0; i < 16; i++) {
+        int along = (dot[i][0] - a[0]) * dr + (dot[i][1] - a[1]) * dg + (dot[i][2] - a[2]) * db;
+        int k = length && along > 0 ? (3 * along + length / 2) / length : 0;
+        pick[i] = k > 3 ? 3 : k;
+    }
+}
+
+// Compresses the four rows just read into a row of squares.
+static void pack_rows(Square *square) {
+    for (int left = 0; left < VALMENU_W; left += 4, square++) {
+        int dot[16][3], middle[3] = { 0, 0, 0 };
+        for (int i = 0; i < 16; i++) {
+            uint32_t v = four_rows[(i / 4) * VALMENU_W + left + (i & 3)];
+            for (int c = 0; c < 3; c++) {
+                dot[i][c] = (v >> (8 * c)) & 0xFF;
+                middle[c] += dot[i][c];
+            }
+        }
+        for (int c = 0; c < 3; c++)
+            middle[c] /= 16;
+        // start with the two dots furthest apart ...
+        int one = farthest(dot, middle), other = farthest(dot, dot[one]);
+        int a[3], b[3], pick[16];
+        for (int c = 0; c < 3; c++) {
+            a[c] = dot[one][c];
+            b[c] = dot[other][c];
+        }
+        choose(dot, a, b, pick);
+        // ... then move them to what suits all sixteen best
+        int aa = 0, ab = 0, bb = 0, to_a[3] = { 0, 0, 0 }, to_b[3] = { 0, 0, 0 };
+        for (int i = 0; i < 16; i++) {
+            int k = pick[i];
+            aa += (3 - k) * (3 - k);
+            ab += (3 - k) * k;
+            bb += k * k;
+            for (int c = 0; c < 3; c++) {
+                to_a[c] += 3 * (3 - k) * dot[i][c];
+                to_b[c] += 3 * k * dot[i][c];
+            }
+        }
+        int det = aa * bb - ab * ab;
+        for (int c = 0; det && c < 3; c++) {
+            int x = (bb * to_a[c] - ab * to_b[c] + det / 2) / det;
+            int y = (aa * to_b[c] - ab * to_a[c] + det / 2) / det;
+            a[c] = x < 0 ? 0 : x > 255 ? 255 : x;
+            b[c] = y < 0 ? 0 : y > 255 ? 255 : y;
+        }
+        if (!det) {         // all alike: their average
+            for (int c = 0; c < 3; c++)
+                a[c] = b[c] = middle[c];
+        }
+        choose(dot, a, b, pick);
+        for (int c = 0; c < 3; c++) {
+            square->from[c] = a[c];
+            square->to[c] = b[c];
+        }
+        for (int row = 0; row < 4; row++)
+            square->picks[row] = pick[4 * row] | pick[4 * row + 1] << 2 |
+                                 pick[4 * row + 2] << 4 | pick[4 * row + 3] << 6;
+    }
 }
 
 // The picture to show while an app loads, if the launcher left one.
@@ -242,23 +388,11 @@ static void load_picture(void) {
     if (fd < 0)
         return;
     int y = 0;
-    while (y < SMALL_H && ksceIoRead(fd, two_rows, sizeof(two_rows)) == sizeof(two_rows)) {
-        uint16_t *to = small_picture + y * SMALL_W;
-        for (int x = 0; x < SMALL_W; x++) {
-            // four dots become one
-            uint32_t four[4] = { two_rows[2 * x], two_rows[2 * x + 1],
-                                 two_rows[VALMENU_W + 2 * x], two_rows[VALMENU_W + 2 * x + 1] };
-            uint32_t r = 0, g = 0, b = 0;
-            for (int i = 0; i < 4; i++) {
-                r += four[i] & 0xFF;
-                g += (four[i] >> 8) & 0xFF;
-                b += (four[i] >> 16) & 0xFF;
-            }
-            to[x] = r >> 5 | (g >> 4) << 5 | (b >> 5) << 11;
-        }
-        y++;
+    while (y < VALMENU_H && ksceIoRead(fd, four_rows, sizeof(four_rows)) == sizeof(four_rows)) {
+        pack_rows(packed + (y / 4) * (VALMENU_W / 4));
+        y += 4;
     }
-    if (y == SMALL_H)
+    if (y == VALMENU_H)
         with_picture = 1;
     ksceIoClose(fd);
     ksceIoRemove(VALCOVER_PICTURE);         // it was for this once
@@ -268,6 +402,7 @@ static void load_picture(void) {
 static void load_shot(const char *game) {
     const int bytes = VALMENU_W * VALMENU_H * 4;
     shot_pixels = NULL;
+    shot16 = NULL;
     SceUID fd = ksceIoOpen(VALMENU_PATH, SCE_O_RDONLY, 0);
     if (fd < 0)
         return;
@@ -279,9 +414,15 @@ static void load_shot(const char *game) {
         good = b.x >= 8 && b.y >= 8 && b.w <= VALMENU_W && b.h <= VALMENU_H &&
                b.x + b.w <= VALMENU_W - 8 && b.y + b.h <= VALMENU_H - 8;
     }
-    void *base = good ? picture_memory() : NULL;
-    if (base && ksceIoRead(fd, base, bytes) == bytes)
-        shot_pixels = base;
+    if (good) {
+        void *base = picture_memory(bytes);
+        if (base) {
+            if (ksceIoRead(fd, base, bytes) == bytes)
+                shot_pixels = base;
+        } else if ((base = picture_memory(bytes / 2)) && read_16(fd, base)) {
+            shot16 = base;          // a big game leaves too little for the whole thing
+        }
+    }
     ksceIoClose(fd);
 }
 
@@ -289,6 +430,13 @@ static void load_shot(const char *game) {
 // beside a game it is once instead, and twice means you want LiveArea, as does pressing
 // it while the screen is covered. (Opening any other launcher may close the game, which
 // one stray press mustn't do.)
+// Whether the cover is up because a launcher is starting something. PS is kept from the
+// system until it is there: pressed in between, it leaves things half started.
+static int starting_app(void) {
+    return covering && !with_logo && !resuming && asked_by != shell_pid &&
+           (int32_t)(until - (uint32_t)ksceKernelGetSystemTimeWide()) > 0;
+}
+
 static int ps_watch_thread(SceSize args, void *argp) {
     int was_down = 0, tapped = 0, chosen = 0, spoiled = 0, second = 0;
     uint32_t down_at = 0, tapped_at = 0, old_buttons = 0, closed_at = 0, quiet_until = 0;
@@ -325,7 +473,7 @@ static int ps_watch_thread(SceSize args, void *argp) {
             // A press that closes the menu doesn't count. Where one press is enough,
             // neither does one that lifts the cover, or the second of two. Where it takes
             // two, one over the cover still counts: it can outlast what it was hiding.
-            spoiled = menu_open || (ps_once && (covering || tapped)) ||
+            spoiled = starting_app() || menu_open || (ps_once && (covering || tapped)) ||
                       (int32_t)(quiet_until - now) > 0 || now - app_took_ps < 200000;
             tapped = 0;
         }
@@ -352,7 +500,7 @@ static int ps_watch_thread(SceSize args, void *argp) {
             tapped = 0;
             ps_asked = 1;
         }
-        if (down && covering)
+        if (down && covering && !starting_app())
             covering = 0;
         uint32_t pressed = pad.buttons & ~old_buttons;
         old_buttons = pad.buttons;
@@ -368,7 +516,7 @@ static int ps_watch_thread(SceSize args, void *argp) {
             if (pressed & SCE_CTRL_CIRCLE)
                 menu_asking = 0;
         } else if (!chosen) {
-            if (!shot_pixels) {                     // plain: one button above the other
+            if (!shot_pixels && !shot16) {          // plain: one button above the other
                 if (pressed & SCE_CTRL_UP)
                     menu_row = 0;
                 if (pressed & SCE_CTRL_DOWN)
@@ -429,6 +577,19 @@ static void hide_buttons(SceCtrlData *user, int count) {
     }
 }
 
+// Takes just the PS button out.
+static void hide_ps(SceCtrlData *user, int count) {
+    for (int i = 0; i < count && i < 64; i++) {
+        SceCtrlData d;
+        if (ksceKernelCopyFromUser(&d, user + i, sizeof(d)) < 0)
+            return;
+        if (!(d.buttons & SCE_CTRL_PSBUTTON))
+            continue;
+        d.buttons &= ~SCE_CTRL_PSBUTTON;
+        ksceKernelCopyToUser(user + i, &d, sizeof(d));
+    }
+}
+
 static void hide_touches(SceTouchData *user, int count) {
     SceUInt32 none = 0;
     for (int i = 0; i < count && i < 64; i++)
@@ -452,6 +613,9 @@ static SceUID ctrl_ids[CTRL_HOOKS], touch_ids[TOUCH_HOOKS];
         int got = TAI_CONTINUE(int, ctrl_refs[n], port, data, count);       \
         if (got > 0 && menu_blocks())                                       \
             hide_buttons(data, got);                                        \
+        else if (got > 0 && starting_app() &&                               \
+                 ksceKernelGetProcessId() == shell_pid)                     \
+            hide_ps(data, got);                                             \
         return got;                                                         \
     }
 #define TOUCH_HOOK(n)                                                       \
@@ -639,8 +803,11 @@ int valCoverResume(void) {
     uint32_t state;
     ENTER_SYSCALL(state);
     gone_pid = 0;
-    cover(ksceKernelGetProcessId(), RESUME_HOLD_MS + 800, 0);
+    // The Vita takes about 0.6 s. The game isn't always seen drawing, so the time
+    // given here is what usually ends the cover.
+    cover(ksceKernelGetProcessId(), RESUME_HOLD_MS + 200, 0);
     hold_until += RESUME_HOLD_MS * 1000;
+    resuming = 1;
     EXIT_SYSCALL(state);
     return 0;
 }

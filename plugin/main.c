@@ -475,8 +475,17 @@ static void cover_launches(void) {
     valCoverLauncher(wanted ? launcher_pid : 0);
 }
 
+// Apps can lock the PS button, and most do while starting. We still see it pressed, but
+// the system does nothing, so the app is still on screen instead of LiveArea.
+static int app_still_in_front(void) {
+    SceInt32 appId = 0;
+    return sceAppMgrGetRunningAppIdListForShell(&appId, 1) > 0 && appId != 0;
+}
+
 static void ps_twice(void) {
     if (cover_version < VALCOVER_HAS_PS_TWICE || valCoverPsTwice() != 1 || session_disabled || disabled_flag_exists())
+        return;
+    if (app_still_in_front())
         return;
     char titleid[10];
     if (!read_config(titleid))
