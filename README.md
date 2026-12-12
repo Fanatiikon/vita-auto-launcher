@@ -226,3 +226,9 @@ Outputs:
 - PS Vita with HENkaku or Ensō (firmware 3.60 or 3.65). The black cover has so far only been tested on a PS Vita 1000 running 3.65.
 - taiHEN
 - Docker (for building)
+
+## Credits
+
+Vita Auto Launcher began as a fork of [vita-auto-launcher](https://github.com/rnikoopour/vita-auto-launcher) by Reza Nikoopour. The original plugin, which opens your chosen app when the Vita starts and again when a game closes, is his work, and this project would not exist without it. Thank you.
+
+The plugin and the configurator app are his. This fork adds the black cover over LiveArea (the `ValCover` kernel plugin), the pause menu, PS button handling and support for launchers that stay open, and extends the configurator so it can install and update the plugins on the Vita itself.
