@@ -3,7 +3,7 @@
 #define RELEASE_H
 
 // The version of the plugins this app comes with. Release tags are "v" and this.
-#define VAL_VERSION "1.4.0"
+#define VAL_VERSION "1.5.1"
 
 typedef struct {
     char tag[32];       // e.g. "v1.2.0"

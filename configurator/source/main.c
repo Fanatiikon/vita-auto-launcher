@@ -5,6 +5,7 @@
 #include <stdlib.h>
 
 #include "setup.h"
+#include "release.h"
 
 #define CONFIG_PATH   "ux0:/data/VitaAutoLauncher/config.txt"
 #define DISABLE_PATH  "ux0:/data/VitaAutoLauncher/disabled"
@@ -352,7 +353,7 @@ int main(void) {
         // Header
         unsigned int hdr_col = plugin_disabled ? COL_HEADER_DIS : COL_HEADER;
         vita2d_draw_rectangle(0, 0, SCREEN_W, HEADER_H, hdr_col);
-        vita2d_pgf_draw_text(pgf, 24, 40, COL_WHITE, 1.2f, "Vita Auto Launcher");
+        vita2d_pgf_draw_text(pgf, 24, 40, COL_WHITE, 1.2f, "Vita Auto Launcher " VAL_VERSION);
 
         const char *status_str = plugin_disabled ? "DISABLED" : "ENABLED";
         unsigned int status_col = plugin_disabled ? COL_RED : COL_GREEN;
