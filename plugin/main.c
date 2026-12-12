@@ -690,12 +690,39 @@ static void count_play_time(const char *front) {
 
 static void psp_first_cover(const char *id);
 
+static char expected[10];       // the app a launcher last said it was starting
+
+// PS while it was still loading sends it to the background before it has appeared: ask
+// for it again until it is on screen. Once isn't always enough, as the system may still
+// be busy with the press.
+#define AGAIN_FIRST_US 500000
+#define AGAIN_US       1500000
+#define AGAIN_TRIES    5
+
+static void start_ps(void) {
+    static SceUInt64 next;
+    static int tries;
+    if (cover_version >= VALCOVER_HAS_START_PS && valCoverStartPress() == 1 && expected[0]) {
+        tries = AGAIN_TRIES;
+        next = sceKernelGetSystemTimeWide() + AGAIN_FIRST_US;
+    }
+    if (!tries || sceKernelGetSystemTimeWide() < next)
+        return;
+    if (app_still_in_front() && tries < AGAIN_TRIES) {
+        tries = 0;                          // it is here
+        return;
+    }
+    launch_titleid(expected);
+    next = sceKernelGetSystemTimeWide() + AGAIN_US;
+    if (!--tries)
+        cover_stop();                       // give up: show what there is
+}
+
 // A launcher can name the app it is about to start, by writing its title ID to
 // LAUNCHED_PATH. Without that, an app sent to the background while still loading is
 // never seen on screen, and closing it goes unnoticed. Returns 1 once that app is
 // running, having made it the tracked game.
 static int adopt_launched(void) {
-    static char expected[10];
     static int polls_left = 0;
 
     SceUID fd = sceIoOpen(LAUNCHED_PATH, SCE_O_RDONLY, 0);
@@ -777,6 +804,7 @@ static int launcher_thread(SceSize args, void *argp) {
 
         if (state != STATE_INIT) {
             cover_launches();
+            start_ps();
             ps_twice();
             menu_answer();
         }

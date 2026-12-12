@@ -22,6 +22,14 @@ if (_vshKernelSearchModuleByName("ValCover", search) >= 0)
     valCoverShow(5000);
 ```
 
+## Tell VAL which app you are starting (recommended)
+
+Write the app's title ID (9 characters) to `ux0:/data/VitaAutoLauncher/launched` just before
+you start it. If the user presses PS while the app is still loading, the system sends it
+to the background before it has appeared. VAL ignores that press and asks for the app
+again, but it can only do that if it knows which app you started. Without the note the
+user can end up in LiveArea, and the app may be lost. See the README for the details.
+
 ## Your own picture while the game loads
 
 Before `valCoverShow`, write a 960x544 RGBA picture to `VALCOVER_PICTURE`

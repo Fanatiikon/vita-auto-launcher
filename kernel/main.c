@@ -25,8 +25,10 @@
 #define BOOT_MAX_MS    9000      // starting up takes longer
 #define AFTER_EXIT_MS  3000
 #define AGAIN_MAX_MS   25000    // waiting for an app that is being started again
+#define LAUNCH_MAX_MS  15000    // waiting for an app that was just started
+#define START_AGAIN_US 1500000  // for LiveArea to leave after an app is asked for again
 #define RESUME_HOLD_MS 500       // how long LiveArea takes to get out of the way
-#define PS_TAP_US      400000    // a press of PS shorter than this is a tap
+#define PS_TAP_US      700000    // a press of PS shorter than this is a tap
 #define PS_GAP_US      300000    // and a second one this soon makes it a double press
 #define PS_TWICE_US    400000    // where two are needed, how soon the second must follow
 #define PS_COVER_MS    1500      // black after a press, until the launcher or menu takes over
@@ -97,6 +99,8 @@ static uint16_t *volatile shot16 = NULL;    // the same, two bytes a dot, if tha
 static uint32_t *volatile shot_pixels = NULL;
 
 static volatile int resuming = 0;           // the cover is over a game on its way back
+static volatile int launching = 0;          // the cover is over an app that the launcher just started
+static volatile int start_pressed = 0;      // PS was pressed then, and nobody has asked yet
 
 static volatile int over_app;              // the cover goes over the app's own frames too
 static volatile int have_picture;          // the loading picture is in memory
@@ -115,6 +119,7 @@ static void cover(SceUID by, unsigned int ms, int logo) {
     over_app = 0;
     black_now = 0;
     resuming = 0;
+    launching = 0;
     asked_by = by;
     hold_until = (uint32_t)ksceKernelGetSystemTimeWide();
     until = hold_until + ms * 1000;
@@ -577,7 +582,8 @@ static void load_shot(const char *game) {
 // Whether the cover is up because a launcher is starting something. PS is kept from the
 // system until it is there: pressed in between, it leaves things half started.
 static int starting_app(void) {
-    return covering && !with_logo && !resuming && asked_by != shell_pid &&
+    // (An app started again, as the first PSP app is, is covered by the shell and counts too.)
+    return covering && !with_logo && (over_app || (!resuming && asked_by != shell_pid)) &&
            (int32_t)(until - (uint32_t)ksceKernelGetSystemTimeWide()) > 0;
 }
 
@@ -636,7 +642,7 @@ static int finger_lifted(int *x, int *y) {
 }
 
 static int ps_watch_thread(SceSize args, void *argp) {
-    int was_down = 0, tapped = 0, chosen = 0, spoiled = 0, second = 0;
+    int was_down = 0, tapped = 0, chosen = 0, spoiled = 0, second = 0, during_start = 0;
     uint32_t down_at = 0, tapped_at = 0, old_buttons = 0, closed_at = 0, quiet_until = 0;
     uint32_t last = (uint32_t)ksceKernelGetSystemTimeWide();
     while (!stopping) {
@@ -667,6 +673,7 @@ static int ps_watch_thread(SceSize args, void *argp) {
         last = now;
         if (down && !was_down) {
             down_at = now;
+            during_start = (launching || over_app) && starting_app();
             second = !ps_once && tapped && now - tapped_at < PS_TWICE_US;
             // A press that closes the menu doesn't count. Where one press is enough,
             // neither does one that lifts the cover, or the second of two. Where it takes
@@ -697,6 +704,14 @@ static int ps_watch_thread(SceSize args, void *argp) {
         if (ps_once && tapped && !down && now - tapped_at >= PS_GAP_US) {   // no second one came
             tapped = 0;
             ps_asked = 1;
+        }
+        if (!down && was_down && during_start) {
+            during_start = 0;
+            start_pressed = 1;
+            // stay black while the app is fetched back, whatever draws meanwhile
+            hold_until = now + START_AGAIN_US;
+            if ((int32_t)(until - now) < LAUNCH_MAX_MS * 1000 / 2)
+                until = now + LAUNCH_MAX_MS * 1000 / 2;
         }
         if (down && covering && !starting_app())
             covering = 0;
@@ -905,6 +920,7 @@ static int launcher_starting(void) {
         return 0;
     gone_pid = 0;
     cover(by, MAX_MS, 0);
+    launching = 1;
     return 1;
 }
 
@@ -1069,6 +1085,17 @@ int valCoverBoot(unsigned int ms) {
 
 // For going back to an app that is already open. It draws again at once, while LiveArea
 // is still on its way out, so the cover stays on for a moment whatever else draws.
+// Whether PS was pressed while an app the launcher started was still loading, since this
+// was last asked. The app is then on its way to the background: it has to be asked for again.
+int valCoverStartPress(void) {
+    uint32_t state;
+    ENTER_SYSCALL(state);
+    int result = start_pressed;
+    start_pressed = 0;
+    EXIT_SYSCALL(state);
+    return result;
+}
+
 int valCoverResume(void) {
     uint32_t state;
     ENTER_SYSCALL(state);
