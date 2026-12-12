@@ -76,10 +76,10 @@ Your plugin settings are backed up first (`config.txt.val-backup`), and only Vit
 | Button | Action |
 |--------|--------|
 | Up / Down | Browse installed apps |
-| O | Select as launcher |
+| Confirm (X or O, as set in your Vita's system settings) | Select as launcher |
 | Triangle | Toggle plugin enabled/disabled (persists across reboots) |
 | Square | Install, update or uninstall the plugins |
-| X | Exit |
+| Cancel (the other one) | Exit / back |
 
 ### Bypasses
 

@@ -15,6 +15,7 @@ target_link_libraries(VALConfigurator
   SceCtrl_stub
   SceCommonDialog_stub
   SceSysmodule_stub
+  SceAppUtil_stub
   SceAppMgr_stub_weak
   SceIofilemgr_stub
   SceLibKernel_stub

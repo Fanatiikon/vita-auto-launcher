@@ -6,6 +6,7 @@
 
 #include "setup.h"
 #include "release.h"
+#include "buttons.h"
 
 #define CONFIG_PATH   "ux0:/data/VitaAutoLauncher/config.txt"
 #define DISABLE_PATH  "ux0:/data/VitaAutoLauncher/disabled"
@@ -265,6 +266,9 @@ static void draw_catbar(vita2d_pgf *pgf) {
 // ---- Main ----
 
 int main(void) {
+    SceAppUtilInitParam app_init = {0};
+    SceAppUtilBootParam app_boot = {0};
+    sceAppUtilInit(&app_init, &app_boot);
     vita2d_init();
     vita2d_set_clear_color(COL_BG);
 
@@ -324,7 +328,7 @@ int main(void) {
         }
 
         // Select
-        if (pressed & SCE_CTRL_CIRCLE) {
+        if (pressed & BTN_CONFIRM) {
             if (selected == -1) {
                 clear_config();
                 current_titleid[0] = 0;
@@ -338,7 +342,7 @@ int main(void) {
         if (pressed & SCE_CTRL_TRIANGLE)
             set_disabled(!plugin_disabled);
 
-        if (pressed & SCE_CTRL_CROSS)
+        if (pressed & BTN_CANCEL)
             running = 0;
 
         if (pressed & SCE_CTRL_SQUARE) {
@@ -379,8 +383,11 @@ int main(void) {
         }
 
         // Footer
-        vita2d_pgf_draw_text(pgf, 24, SCREEN_H - 10, COL_DIM, 0.75f,
-            "Left/Right: Category   O: Select   Triangle: Toggle   Square: Install/Update   X: Exit");
+        char footer[128];
+        snprintf(footer, sizeof(footer),
+                 "Left/Right: Category   %s: Select   Triangle: Toggle   Square: Install/Update   %s: Exit",
+                 NAME_CONFIRM, NAME_CANCEL);
+        vita2d_pgf_draw_text(pgf, 24, SCREEN_H - 10, COL_DIM, 0.75f, footer);
 
         vita2d_end_drawing();
         vita2d_swap_buffers();

@@ -6,6 +6,7 @@
 
 #include "online.h"
 #include "setup.h"
+#include "buttons.h"
 #include "taiconfig.h"
 
 #define TAI_DIR      "ur0:tai"
@@ -218,9 +219,9 @@ static void draw(vita2d_pgf *pgf) {
     vita2d_draw_rectangle(0, 0, 960, 80, HEADER);
     vita2d_pgf_draw_text(pgf, 24, 40, WHITE, 1.2f, "Install / Update");
 
-    const char *state = !s.installed ? "Not installed"
-                      : s.current ? "Installed, version " VAL_VERSION
-                                  : "Installed, but not the version in this app";
+    const char *state = !s.installed ? "Plugins not installed"
+                      : s.current ? "Plugins installed, version " VAL_VERSION
+                                  : "Plugins installed, but not the version in this app";
     vita2d_pgf_draw_text(pgf, 24, 68, s.current ? GREEN : AMBER, 0.8f, state);
 
     char first[80], second[80];
@@ -237,9 +238,15 @@ static void draw(vita2d_pgf *pgf) {
     }
 
     if (s.row == ROW_COVER)
-        vita2d_pgf_draw_text(pgf, 24, 390, DIM, 0.85f, "Press O to change it, then choose Install or Update to apply.");
+    {
+        char hint[96];
+        snprintf(hint, sizeof(hint), "Press %s to change it, then choose Install or Update to apply.", NAME_CONFIRM);
+        vita2d_pgf_draw_text(pgf, 24, 390, DIM, 0.85f, hint);
+    }
     vita2d_pgf_draw_text(pgf, 24, 440, s.ask ? AMBER : WHITE, 1.0f, s.message);
-    vita2d_pgf_draw_text(pgf, 24, 534, DIM, 0.75f, "Up/Down: Move   O: Select   X: Back");
+    char footer[80];
+    snprintf(footer, sizeof(footer), "Up/Down: Move   %s: Select   %s: Back", NAME_CONFIRM, NAME_CANCEL);
+    vita2d_pgf_draw_text(pgf, 24, 534, DIM, 0.75f, footer);
     vita2d_end_drawing();
     vita2d_swap_buffers();
 }
@@ -258,7 +265,7 @@ static void finished(const char *problem, const char *done) {
         snprintf(s.message, sizeof(s.message), "%s", problem);
         s.ask = ASK_NOTHING;
     } else {
-        snprintf(s.message, sizeof(s.message), "%s Press O to restart your Vita.", done);
+        snprintf(s.message, sizeof(s.message), "%s Press %s to restart your Vita.", done, NAME_CONFIRM);
         s.ask = ASK_RESTART;
     }
 }
@@ -274,8 +281,8 @@ static void choose(vita2d_pgf *pgf) {
         busy(pgf, "Checking...");
         int found = online_check(&s.plugin, &s.cover);
         if (found == ONLINE_NEWER) {
-            snprintf(s.message, sizeof(s.message), "Version %s is out. Press O to download and install it.",
-                     s.plugin.tag + (s.plugin.tag[0] == 'v'));
+            snprintf(s.message, sizeof(s.message), "Version %s is out. Press %s to download and install it.",
+                     s.plugin.tag + (s.plugin.tag[0] == 'v'), NAME_CONFIRM);
             s.ask = ASK_DOWNLOAD;
         } else {
             snprintf(s.message, sizeof(s.message), "%s",
@@ -284,7 +291,7 @@ static void choose(vita2d_pgf *pgf) {
                                                : "Couldn't check. Try again later.");
         }
     } else if (s.installed) {
-        snprintf(s.message, sizeof(s.message), "Remove Vita Auto Launcher? Press O again to remove it.");
+        snprintf(s.message, sizeof(s.message), "Remove Vita Auto Launcher? Press %s again to remove it.", NAME_CONFIRM);
         s.ask = ASK_REMOVE;
     }
 }
@@ -301,7 +308,7 @@ void setup_screen(vita2d_pgf *pgf) {
         unsigned pressed = pad.buttons & ~old.buttons;
         old = pad;
 
-        if (pressed & SCE_CTRL_CROSS) {
+        if (pressed & BTN_CANCEL) {
             if (!s.ask)
                 return;
             s.ask = ASK_NOTHING;                // "no"
@@ -310,7 +317,7 @@ void setup_screen(vita2d_pgf *pgf) {
             s.row = (s.row + ((pressed & SCE_CTRL_UP) ? ROWS - 1 : 1)) % ROWS;
             s.ask = ASK_NOTHING;
             s.message[0] = 0;
-        } else if (pressed & SCE_CTRL_CIRCLE) {
+        } else if (pressed & BTN_CONFIRM) {
             if (s.ask == ASK_RESTART) {
                 scePowerRequestColdReset();
             } else if (s.ask == ASK_REMOVE) {
