@@ -643,8 +643,12 @@ static int finger_lifted(int *x, int *y) {
 
 static int ps_watch_thread(SceSize args, void *argp) {
     int was_down = 0, tapped = 0, chosen = 0, spoiled = 0, second = 0, during_start = 0;
-    uint32_t down_at = 0, tapped_at = 0, old_buttons = 0, closed_at = 0, quiet_until = 0;
+    uint32_t down_at = 0, tapped_at = 0, old_buttons = 0, closed_at = 0;
     uint32_t last = (uint32_t)ksceKernelGetSystemTimeWide();
+    // When we last woke up. It is compared as "how long ago", never as "is that later than
+    // now": on this 32-bit clock a long-past time looks like a future one after 36 minutes,
+    // and every press was ignored for the next 36.
+    uint32_t woke_at = last - WAKE_QUIET_US;
     while (!stopping) {
         SceCtrlData pad;
         memset(&pad, 0, sizeof(pad));
@@ -667,7 +671,7 @@ static int ps_watch_thread(SceSize args, void *argp) {
         uint32_t now = (uint32_t)ksceKernelGetSystemTimeWide();
         ps_is_down = down;
         if (now - last > 500000) {          // we were asleep
-            quiet_until = now + WAKE_QUIET_US;
+            woke_at = now;
             tapped = 0;
         }
         last = now;
@@ -679,7 +683,7 @@ static int ps_watch_thread(SceSize args, void *argp) {
             // neither does one that lifts the cover, or the second of two. Where it takes
             // two, one over the cover still counts: it can outlast what it was hiding.
             spoiled = starting_app() || menu_open || (ps_once && (covering || tapped)) ||
-                      (int32_t)(quiet_until - now) > 0 || now - app_took_ps < 200000;
+                      now - woke_at < WAKE_QUIET_US || now - app_took_ps < 200000;
             tapped = 0;
         }
         if (down && (pad.buttons & OTHER_BUTTONS))
